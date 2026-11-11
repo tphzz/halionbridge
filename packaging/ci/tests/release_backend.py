@@ -89,6 +89,10 @@ class Backend:
                 stage = "complete" if '"state": "complete"' in data.get("body", "") else "metadata"
                 self.tick(stage)
                 self.current.update(data)
+                # Observed REST draft behavior: a notes-only PATCH can detach
+                # the pending tag. The placeholder is not a Git ref.
+                if self.current["draft"] and "tag_name" not in data:
+                    self.current["tag_name"] = "untagged-offline-placeholder"
                 self.tick(stage + "-response")
             return copy.deepcopy(self.current)
         if "/releases/assets/" in path:

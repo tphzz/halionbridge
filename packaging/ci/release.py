@@ -280,7 +280,9 @@ def refresh_assets(endpoint: str, current: dict, files: list[Path], ctx: dict) -
     checked_current(endpoint, ctx)
     verify_inventory(endpoint, expected)
     verify_remote_tag(base, target(ctx), ctx)
-    api(endpoint, "PATCH", dict(body=notes(ctx), draft=True, make_latest="false"))
+    # Draft notes updates can reset the pending tag when tag_name is omitted.
+    # Send the full identity for completion and for failure recovery below.
+    api(endpoint, "PATCH", metadata(ctx, complete=True))
     checked_current(endpoint, ctx, complete=True)
     verify_inventory(endpoint, expected)
 
@@ -343,7 +345,7 @@ def draft(root: Path, ctx: dict) -> dict:
             actual = api(endpoint)
             check_existing(actual, ctx)
             if all(owners(actual)[0].get(key) == value for key, value in ctx.items()):
-                api(endpoint, "PATCH", dict(body=notes(ctx, complete=False), draft=True, make_latest="false"))
+                api(endpoint, "PATCH", metadata(ctx))
         except (ValueError, OSError, subprocess.SubprocessError):
             pass
         raise ValueError(f"Draft refresh not confirmed complete: {error}. Inspect {location}; do not publish it until a successful retry. Re-run all jobs to repair the draft") from error

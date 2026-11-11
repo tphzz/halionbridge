@@ -52,6 +52,41 @@ class RecoveryTests(unittest.TestCase):
             expected = sorted(path for path in root.iterdir() if path.suffix in (".json", ".zip"))
             self.assertEqual(checksums, [release.digest(path) + "  " + path.name for path in expected])
 
+    def test_completion_and_recovery_updates_preserve_pending_tag_and_commit(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                root, ctx = Path(directory), context()
+                make_packages(root, ctx)
+                backend = Backend(ctx)
+                if fail:
+                    backend.fail("rename")
+                    with self.assertRaises(ValueError):
+                        self.invoke(root, ctx, backend)
+                    self.assertEqual(backend.current["body"], release.notes(ctx, complete=False))
+                else:
+                    self.invoke(root, ctx, backend)
+                    self.assert_complete(backend, root, ctx)
+                self.assertEqual(backend.current["tag_name"], release.target(ctx))
+                self.assertEqual(backend.current["target_commitish"], ctx["sha"])
+                updates = [data for endpoint, method, data in backend.mutations
+                           if method == "PATCH" and endpoint.endswith("/releases/1")]
+                self.assertGreaterEqual(len(updates), 2)
+                for data in updates:
+                    self.assertEqual(data.get("tag_name"), release.target(ctx))
+                    self.assertEqual(data.get("target_commitish"), ctx["sha"])
+                    self.assertIs(data.get("draft"), True)
+
+    def test_temporary_draft_url_is_distinct_from_pending_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, ctx = Path(directory), context()
+            make_packages(root, ctx)
+            backend = Backend(ctx, existing=False)
+            self.invoke(root, ctx, backend)
+            backend.current["html_url"] = "https://github.com/owner/repo/releases/tag/untagged-visible-url"
+            result = self.invoke(root, ctx, backend)
+            self.assertEqual(result["url"], backend.current["html_url"])
+            self.assert_complete(backend, root, ctx)
+
     def test_each_interrupted_branch_refresh_is_repairable(self):
         failures = [("upload", n) for n in range(1, 8)] + [("rename", n) for n in range(1, 8)]
         failures += [(stage, 1) for stage in ("metadata", "delete", "delete-response", "rename-response", "complete", "complete-response", "upload-response")]
