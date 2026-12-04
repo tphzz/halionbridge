@@ -3,6 +3,7 @@
 #include "halionbridge_converters/BuildDirectoryEmitter.h"
 #include "SfzHelperLua.h"
 
+#include <absl/strings/charconv.h>
 #include <sfizz/Defaults.h>
 #include <sfizz/Opcode.h>
 #include <sfizz/Region.h>
@@ -41,6 +42,22 @@ constexpr float kHalionPitchEnvelopeDecayCurve = -0.60f;
 constexpr float kHalionPitchEnvelopeReleaseDuration = 0.01f;
 constexpr float kHalionPitchEnvelopeMinDepthCents = -6000.0f;
 constexpr float kHalionPitchEnvelopeMaxDepthCents = 6000.0f;
+constexpr float kHalionPitchLfoDepthScale = 1.0f / 20.0f;
+constexpr float kHalionSquarePitchLfoDepthScale = 3.0f / 100.0f;
+constexpr float kHalionSquarePitchLfoPitchOffsetScale = 0.5f;
+constexpr float kHalionPitchLfoMinDepthCents = -1200.0f;
+constexpr float kHalionPitchLfoMaxDepthCents = 1200.0f;
+constexpr float kHalionPitchLfoMinFrequencyHz = 0.0f;
+constexpr float kHalionPitchLfoMaxFrequencyHz = 20.0f;
+constexpr float kHalionPitchLfoMinDurationSeconds = 0.0f;
+constexpr float kHalionPitchLfoMaxDurationSeconds = 100.0f;
+constexpr float kHalionFilterEnvelopeAttackAmountScale = 1.0f / 96.0f;
+constexpr float kHalionFilterEnvelopeDecayAmountScale = 1.0f / 48.0f;
+constexpr float kHalionFilterEnvelopePeakLevel = 0.72f;
+constexpr float kHalionFilterEnvelopeDecayScale = 0.30f;
+constexpr float kHalionFilterEnvelopeReleaseDuration = 0.01f;
+constexpr float kHalionFilterEnvelopeMinAmount = -100.0f;
+constexpr float kHalionFilterEnvelopeMaxAmount = 100.0f;
 constexpr int kHalionClassicFilterType = 1;
 constexpr int kHalionClassicSingleFilterMode = 0;
 constexpr int kHalionClassicDualSerialMode = 1;
@@ -76,6 +93,32 @@ struct ConvertedPitchEnvelope
     ConvertedEnvelope envelope;
 };
 
+struct ConvertedFilterEnvelope
+{
+    float amount = 0.0f;
+    ConvertedEnvelope envelope;
+};
+
+struct ConvertedPitchLfo
+{
+    float depth = 0.0f;
+    float rateHz = 0.0f;
+    float phaseDegrees = 0.0f;
+    float delayMs = 0.0f;
+    float fadeMs = 0.0f;
+    int waveForm = 0;
+    float shape = 0.0f;
+    float pitchOffsetCents = 0.0f;
+};
+
+struct ConvertedCrossfade
+{
+    std::optional<int> keyLowWidth;
+    std::optional<int> keyHighWidth;
+    std::optional<int> velocityLowWidth;
+    std::optional<int> velocityHighWidth;
+};
+
 struct ConvertedRegion
 {
     std::string name;
@@ -104,6 +147,9 @@ struct ConvertedRegion
     std::optional<int> filterShapeA;
     std::optional<int> filterShapeB;
     std::optional<ConvertedPitchEnvelope> pitchEnvelope;
+    std::optional<ConvertedPitchLfo> pitchLfo;
+    std::optional<ConvertedFilterEnvelope> filterEnvelope;
+    std::optional<ConvertedCrossfade> crossfade;
     struct
     {
         float start = 0.0f;
@@ -133,6 +179,18 @@ struct SfzFileSearchResult
     std::vector<Diagnostic> diagnostics;
 };
 
+struct ExplicitPitchLfo
+{
+    int index = 1;
+    bool legacy = false;
+    std::optional<float> depthCents;
+    std::optional<float> frequencyHz;
+    std::optional<float> phase;
+    std::optional<float> delaySeconds;
+    std::optional<float> fadeSeconds;
+    std::optional<int> wave;
+};
+
 struct ExplicitRegionOpcodes
 {
     std::optional<int64_t> sampleEnd;
@@ -140,9 +198,14 @@ struct ExplicitRegionOpcodes
     std::optional<int64_t> loopEnd;
     std::optional<int> decayZero;
     std::optional<float> pitchEnvelopeDepthCents;
+    std::optional<float> filterEnvelopeDepthCents;
     std::optional<std::string> filterTypeText;
+    std::vector<ExplicitPitchLfo> pitchLfos;
     std::set<std::string> unsupportedAmpEnvelopeOpcodes;
     std::set<std::string> unsupportedPitchEnvelopeOpcodes;
+    std::set<std::string> unsupportedPitchLfoOpcodes;
+    std::set<std::string> unsupportedFilterEnvelopeOpcodes;
+    std::set<std::string> unsupportedCrossfadeOpcodes;
 };
 
 class ExplicitRegionOpcodeCollector final : public ::sfz::ParserListener
@@ -206,13 +269,22 @@ class ExplicitRegionOpcodeCollector final : public ::sfz::ParserListener
                 explicitOpcodes.decayZero = readZeroFlag(opcode.value);
             else if (opcode.name == "pitcheg_depth")
                 explicitOpcodes.pitchEnvelopeDepthCents = opcode.read(::sfz::Default::egDepth);
+            else if (opcode.name == "fileg_depth")
+                explicitOpcodes.filterEnvelopeDepthCents = opcode.read(::sfz::Default::egDepth);
             else if (opcode.name == "fil_type" || opcode.name == "fil&_type" || opcode.name == "filtype")
                 explicitOpcodes.filterTypeText = lowercaseAscii(opcode.value);
+
+            inspectPitchLfoOpcode(rawOpcode, explicitOpcodes);
+            inspectCrossfadeOpcode(rawOpcode, explicitOpcodes);
 
             if (isUnsupportedAmpEnvelopeOpcode(opcode.name))
                 explicitOpcodes.unsupportedAmpEnvelopeOpcodes.insert(opcode.name);
             if (isUnsupportedPitchEnvelopeOpcode(opcode.name))
                 explicitOpcodes.unsupportedPitchEnvelopeOpcodes.insert(opcode.name);
+            if (isUnsupportedLegacyPitchLfoOpcode(opcode.name))
+                explicitOpcodes.unsupportedPitchLfoOpcodes.insert(opcode.name);
+            if (isUnsupportedFilterEnvelopeOpcode(opcode.name))
+                explicitOpcodes.unsupportedFilterEnvelopeOpcodes.insert(opcode.name);
         }
     }
 
@@ -239,6 +311,171 @@ class ExplicitRegionOpcodeCollector final : public ::sfz::ParserListener
         return text.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), text.begin());
     }
 
+    static std::optional<float> readFloat(const std::string& value)
+    {
+        auto magnitude = std::string_view{value};
+        if (magnitude.starts_with('-'))
+            magnitude.remove_prefix(1);
+        // Abseil additionally recognizes 0x-prefixed hex numbers in general
+        // format. Keep the existing decimal-only SFZ parsing contract.
+        if (magnitude.starts_with("0x") || magnitude.starts_with("0X"))
+            return std::nullopt;
+
+        auto parsed = 0.0f;
+        const auto* begin = value.data();
+        const auto* end = value.data() + value.size();
+        // sfizz already brings Abseil's locale-independent implementation. The
+        // floating-point std overload requires macOS 26, beyond our 13.3 target.
+        const auto result = absl::from_chars(begin, end, parsed);
+        if (result.ec == std::errc{} && result.ptr == end)
+            return parsed;
+
+        return std::nullopt;
+    }
+
+    static std::optional<int> readInt(const std::string& value)
+    {
+        auto parsed = 0;
+        const auto* begin = value.data();
+        const auto* end = value.data() + value.size();
+        const auto result = std::from_chars(begin, end, parsed);
+        if (result.ec == std::errc{} && result.ptr == end)
+            return parsed;
+
+        return std::nullopt;
+    }
+
+    static ExplicitPitchLfo& pitchLfoFor(ExplicitRegionOpcodes& explicitOpcodes, const int index, const bool legacy)
+    {
+        const auto existing =
+            std::find_if(explicitOpcodes.pitchLfos.begin(), explicitOpcodes.pitchLfos.end(),
+                         [index, legacy](const ExplicitPitchLfo& lfo) { return lfo.index == index && lfo.legacy == legacy; });
+        if (existing != explicitOpcodes.pitchLfos.end())
+            return *existing;
+
+        auto& lfo = explicitOpcodes.pitchLfos.emplace_back();
+        lfo.index = index;
+        lfo.legacy = legacy;
+        return lfo;
+    }
+
+    static void inspectPitchLfoOpcode(const ::sfz::Opcode& opcode, ExplicitRegionOpcodes& explicitOpcodes)
+    {
+        const auto name = lowercaseAscii(opcode.name);
+        if (startsWith(name, "pitchlfo_"))
+        {
+            inspectLegacyPitchLfoOpcode(name, opcode.value, explicitOpcodes);
+            return;
+        }
+
+        if (!startsWith(name, "lfo") || name.size() <= 4)
+            return;
+
+        auto cursor = size_t{3};
+        auto index = 0;
+        while (cursor < name.size() && std::isdigit(static_cast<unsigned char>(name[cursor])))
+        {
+            index = (index * 10) + (name[cursor] - '0');
+            ++cursor;
+        }
+
+        if (index <= 0 || cursor >= name.size() || name[cursor] != '_')
+            return;
+
+        const auto suffix = std::string_view{name}.substr(cursor + 1);
+        inspectNumberedPitchLfoOpcode(index, suffix, opcode.value, explicitOpcodes);
+    }
+
+    static void inspectLegacyPitchLfoOpcode(const std::string& name, const std::string& value, ExplicitRegionOpcodes& explicitOpcodes)
+    {
+        const auto parsed = readFloat(value);
+        if (name == "pitchlfo_depth")
+        {
+            auto& lfo = pitchLfoFor(explicitOpcodes, 1, true);
+            lfo.depthCents = parsed.value_or(0.0f);
+        }
+        else if (name == "pitchlfo_freq")
+        {
+            auto& lfo = pitchLfoFor(explicitOpcodes, 1, true);
+            lfo.frequencyHz = parsed.value_or(0.0f);
+        }
+        else if (name == "pitchlfo_delay")
+        {
+            auto& lfo = pitchLfoFor(explicitOpcodes, 1, true);
+            lfo.delaySeconds = parsed.value_or(0.0f);
+        }
+        else if (name == "pitchlfo_fade")
+        {
+            auto& lfo = pitchLfoFor(explicitOpcodes, 1, true);
+            lfo.fadeSeconds = parsed.value_or(0.0f);
+        }
+        else if (name == "pitchlfo_phase")
+        {
+            auto& lfo = pitchLfoFor(explicitOpcodes, 1, true);
+            lfo.phase = parsed.value_or(0.0f);
+        }
+        else
+        {
+            explicitOpcodes.unsupportedPitchLfoOpcodes.insert(name);
+        }
+    }
+
+    static void inspectNumberedPitchLfoOpcode(const int index, const std::string_view suffix, const std::string& value,
+                                              ExplicitRegionOpcodes& explicitOpcodes)
+    {
+        if (suffix == "pitch" || suffix == "freq" || suffix == "phase" || suffix == "delay" || suffix == "fade" || suffix == "wave")
+        {
+            auto& lfo = pitchLfoFor(explicitOpcodes, index, false);
+            if (suffix == "pitch")
+            {
+                const auto parsed = readFloat(value);
+                lfo.depthCents = parsed.value_or(0.0f);
+            }
+            else if (suffix == "freq")
+            {
+                const auto parsed = readFloat(value);
+                lfo.frequencyHz = parsed.value_or(0.0f);
+            }
+            else if (suffix == "phase")
+            {
+                const auto parsed = readFloat(value);
+                lfo.phase = parsed.value_or(0.0f);
+            }
+            else if (suffix == "delay")
+            {
+                const auto parsed = readFloat(value);
+                lfo.delaySeconds = parsed.value_or(0.0f);
+            }
+            else if (suffix == "fade")
+            {
+                const auto parsed = readFloat(value);
+                lfo.fadeSeconds = parsed.value_or(0.0f);
+            }
+            else if (suffix == "wave")
+            {
+                const auto parsed = readInt(value);
+                lfo.wave = parsed.value_or(1);
+            }
+            return;
+        }
+
+        explicitOpcodes.unsupportedPitchLfoOpcodes.insert("lfo" + std::to_string(index) + "_" + std::string{suffix});
+    }
+
+    static void inspectCrossfadeOpcode(const ::sfz::Opcode& opcode, ExplicitRegionOpcodes& explicitOpcodes)
+    {
+        const auto name = lowercaseAscii(opcode.name);
+        if (startsWith(name, "xfin_locc") || startsWith(name, "xfin_hicc") || startsWith(name, "xfout_locc") ||
+            startsWith(name, "xfout_hicc") || name == "xf_cccurve")
+        {
+            explicitOpcodes.unsupportedCrossfadeOpcodes.insert(name);
+            return;
+        }
+
+        if ((name == "xf_keycurve" || name == "xf_velcurve") && lowercaseAscii(opcode.value) != "power")
+            explicitOpcodes.unsupportedCrossfadeOpcodes.insert(name);
+    }
+
     static bool isSupportedStaticAmpEnvelopeOpcode(const std::string& name)
     {
         static const auto supported = std::set<std::string>{"ampeg_attack", "ampeg_decay",   "ampeg_decay_zero", "ampeg_delay",
@@ -250,6 +487,13 @@ class ExplicitRegionOpcodeCollector final : public ::sfz::ParserListener
     {
         static const auto supported =
             std::set<std::string>{"pitcheg_attack", "pitcheg_decay", "pitcheg_delay", "pitcheg_depth", "pitcheg_hold", "pitcheg_sustain"};
+        return supported.contains(name);
+    }
+
+    static bool isSupportedStaticFilterEnvelopeOpcode(const std::string& name)
+    {
+        static const auto supported =
+            std::set<std::string>{"fileg_attack", "fileg_decay", "fileg_delay", "fileg_depth", "fileg_hold", "fileg_sustain"};
         return supported.contains(name);
     }
 
@@ -274,6 +518,27 @@ class ExplicitRegionOpcodeCollector final : public ::sfz::ParserListener
             return false;
 
         return name.find("_pitcheg") != std::string::npos || name.find("_pitch") != std::string::npos;
+    }
+
+    static bool isUnsupportedLegacyPitchLfoOpcode(const std::string& name)
+    {
+        if (!startsWith(name, "pitchlfo_"))
+            return false;
+
+        static const auto supported =
+            std::set<std::string>{"pitchlfo_depth", "pitchlfo_freq", "pitchlfo_phase", "pitchlfo_delay", "pitchlfo_fade"};
+        return !supported.contains(name);
+    }
+
+    static bool isUnsupportedFilterEnvelopeOpcode(const std::string& name)
+    {
+        if (startsWith(name, "fileg_"))
+            return !isSupportedStaticFilterEnvelopeOpcode(name);
+
+        if (!startsWith(name, "eg"))
+            return false;
+
+        return name.find("_fileg") != std::string::npos || name.find("_filter") != std::string::npos;
     }
 
     std::vector<::sfz::Opcode> globalOpcodes;
@@ -695,6 +960,16 @@ bool differsFromDefault(const float value, const float defaultValue)
     return std::abs(value - defaultValue) > 0.0001f;
 }
 
+template <typename Type> bool rangeDiffersFromDefault(const ::sfz::Range<Type, false>& range, const ::sfz::Range<Type>& defaultRange)
+{
+    return range.getStart() != defaultRange.getStart() || range.getEnd() != defaultRange.getEnd();
+}
+
+bool rangeDiffersFromDefault(const ::sfz::Range<float, false>& range, const ::sfz::Range<float>& defaultRange)
+{
+    return differsFromDefault(range.getStart(), defaultRange.getStart()) || differsFromDefault(range.getEnd(), defaultRange.getEnd());
+}
+
 float clampPitchTuneCents(const std::filesystem::path& sourceFile, const int regionIndex, const float value,
                           std::vector<Diagnostic>& diagnostics)
 {
@@ -764,6 +1039,137 @@ float clampPitchEnvelopeLevel(const std::filesystem::path& sourceFile, const int
                                           std::to_string(value) + " is outside HALion's 0..1 pitch-envelope level range; using " +
                                           std::to_string(clamped) + "."));
     return clamped;
+}
+
+float clampPitchLfoDepthCents(const std::filesystem::path& sourceFile, const int regionIndex, const float value,
+                              std::vector<Diagnostic>& diagnostics)
+{
+    if (std::isfinite(value) && value >= kHalionPitchLfoMinDepthCents && value <= kHalionPitchLfoMaxDepthCents)
+        return value;
+
+    const auto clamped = std::isfinite(value) ? std::clamp(value, kHalionPitchLfoMinDepthCents, kHalionPitchLfoMaxDepthCents) : 0.0f;
+    diagnostics.push_back(makeWarning(sourceFile, "pitch-lfo-depth-clamped",
+                                      "Region " + std::to_string(regionIndex + 1) + " pitch LFO depth value " + std::to_string(value) +
+                                          " cents is outside the verified -1200..1200 cent range; using " + std::to_string(clamped) +
+                                          " cents."));
+    return clamped;
+}
+
+float clampPitchLfoFrequencyHz(const std::filesystem::path& sourceFile, const int regionIndex, const float value,
+                               std::vector<Diagnostic>& diagnostics)
+{
+    if (std::isfinite(value) && value >= kHalionPitchLfoMinFrequencyHz && value <= kHalionPitchLfoMaxFrequencyHz)
+        return value;
+
+    const auto clamped = std::isfinite(value) ? std::clamp(value, kHalionPitchLfoMinFrequencyHz, kHalionPitchLfoMaxFrequencyHz) : 0.0f;
+    diagnostics.push_back(makeWarning(sourceFile, "pitch-lfo-frequency-clamped",
+                                      "Region " + std::to_string(regionIndex + 1) + " pitch LFO frequency value " + std::to_string(value) +
+                                          " Hz is outside the verified 0..20 Hz range; using " + std::to_string(clamped) + " Hz."));
+    return clamped;
+}
+
+float clampPitchLfoDurationSeconds(const std::filesystem::path& sourceFile, const int regionIndex, const std::string_view name,
+                                   const float value, std::vector<Diagnostic>& diagnostics)
+{
+    if (std::isfinite(value) && value >= kHalionPitchLfoMinDurationSeconds && value <= kHalionPitchLfoMaxDurationSeconds)
+        return value;
+
+    const auto clamped =
+        std::isfinite(value) ? std::clamp(value, kHalionPitchLfoMinDurationSeconds, kHalionPitchLfoMaxDurationSeconds) : 0.0f;
+    diagnostics.push_back(makeWarning(sourceFile, "pitch-lfo-duration-clamped",
+                                      "Region " + std::to_string(regionIndex + 1) + " " + std::string(name) + " value " +
+                                          std::to_string(value) + " is outside the verified 0..100 second range; using " +
+                                          std::to_string(clamped) + "."));
+    return clamped;
+}
+
+float clampPitchLfoPhase(const std::filesystem::path& sourceFile, const int regionIndex, const float value,
+                         std::vector<Diagnostic>& diagnostics)
+{
+    if (std::isfinite(value) && value >= 0.0f && value <= 1.0f)
+        return value;
+
+    const auto clamped = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+    diagnostics.push_back(makeWarning(sourceFile, "pitch-lfo-phase-clamped",
+                                      "Region " + std::to_string(regionIndex + 1) + " pitch LFO phase value " + std::to_string(value) +
+                                          " is outside the verified 0..1 cycle range; using " + std::to_string(clamped) + "."));
+    return clamped;
+}
+
+float clampFilterEnvelopeAmount(const std::filesystem::path& sourceFile, const int regionIndex, const std::string_view name,
+                                const float value, std::vector<Diagnostic>& diagnostics)
+{
+    if (std::isfinite(value) && value >= kHalionFilterEnvelopeMinAmount && value <= kHalionFilterEnvelopeMaxAmount)
+        return value;
+
+    const auto clamped = std::isfinite(value) ? std::clamp(value, kHalionFilterEnvelopeMinAmount, kHalionFilterEnvelopeMaxAmount) : 0.0f;
+    diagnostics.push_back(makeWarning(sourceFile, "filter-envelope-amount-clamped",
+                                      "Region " + std::to_string(regionIndex + 1) + " " + std::string(name) +
+                                          " maps outside HALion's Filter.EnvAmount -100..100 range; using " + std::to_string(clamped) +
+                                          "."));
+    return clamped;
+}
+
+float clampFilterEnvelopeDuration(const std::filesystem::path& sourceFile, const int regionIndex, const std::string_view name,
+                                  const float value, std::vector<Diagnostic>& diagnostics)
+{
+    if (std::isfinite(value) && value >= 0.0f && value <= 30.0f)
+        return value;
+
+    const auto clamped = std::isfinite(value) ? std::clamp(value, 0.0f, 30.0f) : 0.0f;
+    diagnostics.push_back(makeWarning(sourceFile, "filter-envelope-duration-clamped",
+                                      "Region " + std::to_string(regionIndex + 1) + " " + std::string(name) + " value " +
+                                          std::to_string(value) + " is outside HALion's 0..30 second envelope-point range; using " +
+                                          std::to_string(clamped) + "."));
+    return clamped;
+}
+
+float clampFilterEnvelopeLevel(const std::filesystem::path& sourceFile, const int regionIndex, const std::string_view name,
+                               const float value, std::vector<Diagnostic>& diagnostics)
+{
+    if (std::isfinite(value) && value >= 0.0f && value <= 1.0f)
+        return value;
+
+    const auto clamped = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+    diagnostics.push_back(makeWarning(sourceFile, "filter-envelope-level-clamped",
+                                      "Region " + std::to_string(regionIndex + 1) + " " + std::string(name) + " value " +
+                                          std::to_string(value) + " is outside HALion's 0..1 filter-envelope level range; using " +
+                                          std::to_string(clamped) + "."));
+    return clamped;
+}
+
+float filterEnvelopeDecayStartLevel(const float absDepthCents)
+{
+    if (absDepthCents <= 1200.0f)
+        return kHalionFilterEnvelopePeakLevel;
+
+    if (absDepthCents < 2400.0f)
+    {
+        const auto t = (absDepthCents - 1200.0f) / 1200.0f;
+        return kHalionFilterEnvelopePeakLevel + ((0.40f - kHalionFilterEnvelopePeakLevel) * t);
+    }
+
+    return 0.40f;
+}
+
+float filterEnvelopeDecayCurve(const float absDepthCents)
+{
+    if (absDepthCents <= 1200.0f)
+        return -0.77f;
+
+    if (absDepthCents < 2400.0f)
+    {
+        const auto t = (absDepthCents - 1200.0f) / 1200.0f;
+        return -0.77f + ((-0.40f - -0.77f) * t);
+    }
+
+    if (absDepthCents < 4800.0f)
+    {
+        const auto t = (absDepthCents - 2400.0f) / 2400.0f;
+        return -0.40f + ((-0.60f - -0.40f) * t);
+    }
+
+    return -0.60f;
 }
 
 float clampSampleOscLevelDb(const std::filesystem::path& sourceFile, const int regionIndex, const float value,
@@ -973,6 +1379,176 @@ ConvertedPitchEnvelope convertPitchEnvelope(const std::filesystem::path& sourceF
     return converted;
 }
 
+std::optional<ExplicitPitchLfo> selectPitchLfo(const ExplicitRegionOpcodes& explicitOpcodes)
+{
+    const auto candidate = std::find_if(explicitOpcodes.pitchLfos.begin(), explicitOpcodes.pitchLfos.end(), [](const ExplicitPitchLfo& lfo)
+                                        { return lfo.depthCents && differsFromDefault(*lfo.depthCents, 0.0f); });
+    if (candidate == explicitOpcodes.pitchLfos.end())
+        return std::nullopt;
+
+    return *candidate;
+}
+
+ConvertedPitchLfo convertPitchLfo(const std::filesystem::path& sourceFile, const int regionIndex, const ExplicitPitchLfo& source,
+                                  std::vector<Diagnostic>& diagnostics)
+{
+    auto converted = ConvertedPitchLfo{};
+    const auto depthCents = clampPitchLfoDepthCents(sourceFile, regionIndex, source.depthCents.value_or(0.0f), diagnostics);
+    converted.depth = depthCents * kHalionPitchLfoDepthScale;
+    converted.rateHz = clampPitchLfoFrequencyHz(sourceFile, regionIndex, source.frequencyHz.value_or(0.0f), diagnostics);
+    converted.phaseDegrees = clampPitchLfoPhase(sourceFile, regionIndex, source.phase.value_or(0.0f), diagnostics) * 360.0f;
+    converted.delayMs = clampPitchLfoDurationSeconds(sourceFile, regionIndex, source.legacy ? "pitchlfo_delay" : "lfo_delay",
+                                                     source.delaySeconds.value_or(0.0f), diagnostics) *
+                        1000.0f;
+    converted.fadeMs = clampPitchLfoDurationSeconds(sourceFile, regionIndex, source.legacy ? "pitchlfo_fade" : "lfo_fade",
+                                                    source.fadeSeconds.value_or(0.0f), diagnostics) *
+                       1000.0f;
+    switch (source.wave.value_or(1))
+    {
+    case 0:
+        converted.waveForm = 1;
+        converted.shape = 25.0f;
+        break;
+    case 1:
+        converted.waveForm = 0;
+        break;
+    case 3:
+        converted.depth = depthCents * kHalionSquarePitchLfoDepthScale;
+        converted.waveForm = 3;
+        converted.shape = 50.0f;
+        converted.pitchOffsetCents = depthCents * kHalionSquarePitchLfoPitchOffsetScale;
+        break;
+    case 6:
+        converted.waveForm = 4;
+        break;
+    case 7:
+        converted.waveForm = 2;
+        break;
+    case 12:
+        converted.waveForm = 6;
+        break;
+    default:
+        break;
+    }
+    return converted;
+}
+
+bool isSupportedPitchLfoWave(const ExplicitPitchLfo& lfo)
+{
+    if (!lfo.wave)
+        return true;
+
+    switch (*lfo.wave)
+    {
+    case 0:
+    case 1:
+    case 3:
+    case 6:
+    case 7:
+    case 12:
+        return true;
+    default:
+        return false;
+    }
+}
+
+ConvertedFilterEnvelope convertFilterEnvelope(const std::filesystem::path& sourceFile, const int regionIndex,
+                                              const ::sfz::EGDescription& filterEG, const float depthCents,
+                                              std::vector<Diagnostic>& diagnostics)
+{
+    auto converted = ConvertedFilterEnvelope{};
+    const auto absDepthCents = std::abs(depthCents);
+
+    const auto delay = clampFilterEnvelopeDuration(sourceFile, regionIndex, "fileg_delay", filterEG.delay, diagnostics);
+    const auto attack = clampFilterEnvelopeDuration(sourceFile, regionIndex, "fileg_attack", filterEG.attack, diagnostics);
+    const auto hold = clampFilterEnvelopeDuration(sourceFile, regionIndex, "fileg_hold", filterEG.hold, diagnostics);
+    const auto decay = clampFilterEnvelopeDuration(sourceFile, regionIndex, "fileg_decay", filterEG.decay, diagnostics);
+    const auto sustain = clampFilterEnvelopeLevel(sourceFile, regionIndex, "fileg_sustain", filterEG.sustain, diagnostics);
+
+    auto& envelope = converted.envelope;
+    auto appendPoint = [&envelope](const float level, const float duration, const float curve)
+    { envelope.points.push_back(ConvertedEnvelopePoint{level, duration, curve}); };
+
+    if (attack > 0.0f || sustain >= 1.0f)
+    {
+        converted.amount = clampFilterEnvelopeAmount(sourceFile, regionIndex, "fileg_depth",
+                                                     depthCents * kHalionFilterEnvelopeAttackAmountScale, diagnostics);
+
+        if (delay > 0.0f)
+        {
+            appendPoint(0.0f, 0.0f, 0.0f);
+            appendPoint(0.0f, delay, 0.0f);
+        }
+
+        if (envelope.points.empty())
+            appendPoint(0.0f, 0.0f, 0.0f);
+
+        appendPoint(kHalionFilterEnvelopePeakLevel, attack, 0.0f);
+        if (hold > 0.0f)
+            appendPoint(kHalionFilterEnvelopePeakLevel, hold, 0.0f);
+
+        const auto sustainLevel = kHalionFilterEnvelopePeakLevel * sustain;
+        if (decay > 0.0f && sustain < 1.0f)
+            appendPoint(sustainLevel, decay * kHalionFilterEnvelopeDecayScale, filterEnvelopeDecayCurve(absDepthCents));
+        else
+            appendPoint(sustainLevel, 0.0f, 0.0f);
+    }
+    else
+    {
+        converted.amount = clampFilterEnvelopeAmount(sourceFile, regionIndex, "fileg_depth",
+                                                     depthCents * kHalionFilterEnvelopeDecayAmountScale, diagnostics);
+        appendPoint(filterEnvelopeDecayStartLevel(absDepthCents), 0.0f, 0.0f);
+        appendPoint(0.0f, decay * kHalionFilterEnvelopeDecayScale, filterEnvelopeDecayCurve(absDepthCents));
+    }
+
+    envelope.sustainIndex = static_cast<int>(envelope.points.size());
+    appendPoint(0.0f, kHalionFilterEnvelopeReleaseDuration, -1.0f);
+
+    return converted;
+}
+
+std::optional<ConvertedCrossfade> convertCrossfade(const ::sfz::Region& region, ConvertedRegion& converted)
+{
+    auto crossfade = ConvertedCrossfade{};
+
+    if (rangeDiffersFromDefault(region.crossfadeKeyInRange, ::sfz::Default::crossfadeKeyInRange))
+    {
+        const auto low = clampMidi(static_cast<int>(region.crossfadeKeyInRange.getStart()));
+        const auto high = clampMidi(static_cast<int>(region.crossfadeKeyInRange.getEnd()));
+        converted.keyLow = std::max(converted.keyLow, low);
+        crossfade.keyLowWidth = std::max(0, high - low + 1);
+    }
+
+    if (rangeDiffersFromDefault(region.crossfadeKeyOutRange, ::sfz::Default::crossfadeKeyOutRange))
+    {
+        const auto low = clampMidi(static_cast<int>(region.crossfadeKeyOutRange.getStart()));
+        const auto high = clampMidi(static_cast<int>(region.crossfadeKeyOutRange.getEnd()));
+        converted.keyHigh = std::min(converted.keyHigh, high);
+        crossfade.keyHighWidth = std::max(0, high - low + 1);
+    }
+
+    if (rangeDiffersFromDefault(region.crossfadeVelInRange, ::sfz::Default::crossfadeVelInRange))
+    {
+        const auto low = normalizedVelocityStartToMidi(region.crossfadeVelInRange.getStart());
+        const auto high = normalizedVelocityEndToMidi(region.crossfadeVelInRange.getEnd());
+        converted.velocityLow = std::max(converted.velocityLow, low);
+        crossfade.velocityLowWidth = std::max(0, high - low);
+    }
+
+    if (rangeDiffersFromDefault(region.crossfadeVelOutRange, ::sfz::Default::crossfadeVelOutRange))
+    {
+        const auto low = normalizedVelocityStartToMidi(region.crossfadeVelOutRange.getStart());
+        const auto high = normalizedVelocityEndToMidi(region.crossfadeVelOutRange.getEnd());
+        converted.velocityHigh = std::min(converted.velocityHigh, high);
+        crossfade.velocityHighWidth = std::max(0, high - low);
+    }
+
+    if (crossfade.keyLowWidth || crossfade.keyHighWidth || crossfade.velocityLowWidth || crossfade.velocityHighWidth)
+        return crossfade;
+
+    return std::nullopt;
+}
+
 ConvertedRegion convertRegion(const std::filesystem::path& sourceFile, const int regionIndex, const ::sfz::Region& region,
                               const ExplicitRegionOpcodes& explicitOpcodes, std::vector<Diagnostic>& diagnostics)
 {
@@ -986,6 +1562,7 @@ ConvertedRegion convertRegion(const std::filesystem::path& sourceFile, const int
     converted.velocityLow = normalizedVelocityStartToMidi(region.velocityRange.getStart());
     converted.velocityHigh = normalizedVelocityEndToMidi(region.velocityRange.getEnd());
     converted.rootKey = clampMidi(static_cast<int>(region.pitchKeycenter));
+    converted.crossfade = convertCrossfade(region, converted);
     if (region.offset != ::sfz::Default::offset)
         converted.sampleOffset = region.offset;
     if (explicitOpcodes.sampleEnd)
@@ -1008,6 +1585,20 @@ ConvertedRegion convertRegion(const std::filesystem::path& sourceFile, const int
     {
         converted.pitchEnvelope =
             convertPitchEnvelope(sourceFile, regionIndex, *region.pitchEG, *explicitOpcodes.pitchEnvelopeDepthCents, diagnostics);
+    }
+    if (const auto pitchLfo = selectPitchLfo(explicitOpcodes))
+    {
+        if (isSupportedPitchLfoWave(*pitchLfo))
+        {
+            converted.pitchLfo = convertPitchLfo(sourceFile, regionIndex, *pitchLfo, diagnostics);
+        }
+        else
+        {
+            diagnostics.push_back(makeWarning(sourceFile, "unsupported-pitch-lfo",
+                                              "Region " + std::to_string(regionIndex + 1) + " uses lfo" + std::to_string(pitchLfo->index) +
+                                                  "_wave=" + std::to_string(*pitchLfo->wave) +
+                                                  "; generated Lua maps only verified static pitch LFO waveforms 0, 1, 3, 6, 7, and 12."));
+        }
     }
 
     (void)clampEnvelopeLevel(sourceFile, regionIndex, "ampeg_start", region.amplitudeEG.start, diagnostics);
@@ -1055,6 +1646,21 @@ ConvertedRegion convertRegion(const std::filesystem::path& sourceFile, const int
             diagnostics.push_back(makeWarning(sourceFile, "unsupported-filter-type",
                                               "Region " + std::to_string(regionIndex + 1) +
                                                   " uses an SFZ filter type that has not been mapped to HALion output."));
+        }
+    }
+
+    if (region.filterEG && explicitOpcodes.filterEnvelopeDepthCents && differsFromDefault(*explicitOpcodes.filterEnvelopeDepthCents, 0.0f))
+    {
+        if (converted.filterCutoff)
+        {
+            converted.filterEnvelope =
+                convertFilterEnvelope(sourceFile, regionIndex, *region.filterEG, *explicitOpcodes.filterEnvelopeDepthCents, diagnostics);
+        }
+        else
+        {
+            diagnostics.push_back(makeWarning(sourceFile, "filter-envelope-unmapped",
+                                              "Region " + std::to_string(regionIndex + 1) +
+                                                  " uses fileg_depth, but its filter type is not mapped to HALion output."));
         }
     }
 
@@ -1190,6 +1796,20 @@ void appendRegionLua(std::ostringstream& lua, const ConvertedRegion& region)
             << "        },\n";
     }
 
+    if (region.pitchLfo)
+    {
+        lua << "        pitch_lfo = {\n"
+            << "            depth = " << luaNumber(region.pitchLfo->depth) << ",\n"
+            << "            rate_hz = " << luaNumber(region.pitchLfo->rateHz) << ",\n"
+            << "            phase_degrees = " << luaNumber(region.pitchLfo->phaseDegrees) << ",\n"
+            << "            delay_ms = " << luaNumber(region.pitchLfo->delayMs) << ",\n"
+            << "            fade_ms = " << luaNumber(region.pitchLfo->fadeMs) << ",\n"
+            << "            waveform = " << region.pitchLfo->waveForm << ",\n"
+            << "            shape = " << luaNumber(region.pitchLfo->shape) << ",\n"
+            << "            pitch_offset_cents = " << luaNumber(region.pitchLfo->pitchOffsetCents) << ",\n"
+            << "        },\n";
+    }
+
     if (region.tuneCents || region.pitchKeytrack)
     {
         lua << "        pitch = {\n";
@@ -1197,6 +1817,20 @@ void appendRegionLua(std::ostringstream& lua, const ConvertedRegion& region)
             lua << "            tune_cents = " << luaNumber(*region.tuneCents) << ",\n";
         if (region.pitchKeytrack)
             lua << "            keytrack = " << luaNumber(*region.pitchKeytrack) << ",\n";
+        lua << "        },\n";
+    }
+
+    if (region.crossfade)
+    {
+        lua << "        crossfade = {\n";
+        if (region.crossfade->keyLowWidth)
+            lua << "            key_low_width = " << *region.crossfade->keyLowWidth << ",\n";
+        if (region.crossfade->keyHighWidth)
+            lua << "            key_high_width = " << *region.crossfade->keyHighWidth << ",\n";
+        if (region.crossfade->velocityLowWidth)
+            lua << "            velocity_low_width = " << *region.crossfade->velocityLowWidth << ",\n";
+        if (region.crossfade->velocityHighWidth)
+            lua << "            velocity_high_width = " << *region.crossfade->velocityHighWidth << ",\n";
         lua << "        },\n";
     }
 
@@ -1236,15 +1870,30 @@ void appendRegionLua(std::ostringstream& lua, const ConvertedRegion& region)
         lua << "        },\n";
     }
 
+    if (region.filterEnvelope)
+    {
+        lua << "        filter_envelope = {\n"
+            << "            amount = " << luaNumber(region.filterEnvelope->amount) << ",\n"
+            << "            points = {\n";
+        for (const auto& point : region.filterEnvelope->envelope.points)
+            lua << "                { level = " << luaNumber(point.level) << ", duration = " << luaNumber(point.duration)
+                << ", curve = " << luaNumber(point.curve) << " },\n";
+        lua << "            },\n"
+            << "            sustain_index = " << region.filterEnvelope->envelope.sustainIndex << ",\n"
+            << "        },\n";
+    }
+
     lua << "    },\n";
 }
 
-std::string buildLuaSource(const ConvertedSfz& converted)
+std::string buildLuaSource(const ConvertedSfz& converted, const PresetOutputType presetOutputType, const PresetTarget presetTarget)
 {
     std::ostringstream lua;
     lua << "local hb = require(\"halionbridge-sfz\")\n\n"
         << "local layerName = " << luaQuotedString(converted.layerName) << "\n"
         << "local outputFile = " << luaQuotedString(converted.presetFileName) << "\n"
+        << "local presetType = " << luaQuotedString(presetOutputTypeName(presetOutputType)) << "\n"
+        << "local presetTarget = " << luaQuotedString(presetTargetName(presetTarget)) << "\n"
         << "local progressInterval = 5\n"
         << "\n"
         << "-- This file was generated by halionbridge convert sfz. Region data is\n"
@@ -1277,7 +1926,7 @@ std::string buildLuaSource(const ConvertedSfz& converted)
         << "        end\n"
         << "    end\n\n"
         << "    ctx.progress(#regions, #regions + 1, \"Saving \" .. outputFile)\n"
-        << "    local saved, saveErr = hb.save_layer_preset(ctx, layer, outputFile)\n"
+        << "    local saved, saveErr = hb.save_preset(ctx, layer, outputFile, presetType, presetTarget)\n"
         << "    if not saved then\n"
         << "        return hb.fail(saveErr)\n"
         << "    end\n\n"
@@ -1345,6 +1994,37 @@ std::optional<ConvertedSfz> loadSfz(const std::filesystem::path& sfzFile, const 
                                                   "; generated Lua maps the current static pitcheg depth/attack/decay/hold/sustain "
                                                   "candidate but does not yet reproduce this advanced pitch envelope feature exactly."));
         }
+        for (const auto& opcodeName : explicitOpcodes.unsupportedPitchLfoOpcodes)
+        {
+            diagnostics.push_back(makeWarning(
+                sfzFile, "unsupported-pitch-lfo",
+                "Region " + std::to_string(i + 1) + " uses " + opcodeName +
+                    "; generated Lua maps only the verified static pitch LFO subset: pitch depth, rate, phase, delay, and fade."));
+        }
+        const auto pitchLfoCandidateCount =
+            std::count_if(explicitOpcodes.pitchLfos.begin(), explicitOpcodes.pitchLfos.end(),
+                          [](const ExplicitPitchLfo& lfo) { return lfo.depthCents && differsFromDefault(*lfo.depthCents, 0.0f); });
+        if (pitchLfoCandidateCount > 1)
+        {
+            diagnostics.push_back(
+                makeWarning(sfzFile, "unsupported-pitch-lfo",
+                            "Region " + std::to_string(i + 1) +
+                                " uses multiple pitch LFOs; generated Lua maps the first verified static pitch LFO only."));
+        }
+        for (const auto& opcodeName : explicitOpcodes.unsupportedFilterEnvelopeOpcodes)
+        {
+            diagnostics.push_back(makeWarning(sfzFile, "unsupported-filter-envelope",
+                                              "Region " + std::to_string(i + 1) + " uses " + opcodeName +
+                                                  "; generated Lua maps the current static fileg depth/attack/decay/hold/sustain "
+                                                  "candidate but does not yet reproduce this advanced filter envelope feature exactly."));
+        }
+        for (const auto& opcodeName : explicitOpcodes.unsupportedCrossfadeOpcodes)
+        {
+            diagnostics.push_back(
+                makeWarning(sfzFile, "unsupported-crossfade",
+                            "Region " + std::to_string(i + 1) + " uses " + opcodeName +
+                                "; generated Lua maps only key and velocity xfin/xfout crossfades with the default power curve."));
+        }
 
         converted.regions.push_back(convertRegion(sfzFile, i, *region, explicitOpcodes, diagnostics));
     }
@@ -1360,21 +2040,27 @@ std::optional<ConvertedSfz> loadSfz(const std::filesystem::path& sfzFile, const 
 
 std::string helpText()
 {
-    return "Usage:\n"
-           "  halionbridge convert sfz <source-path> [options]\n"
-           "  halionbridge convert sfz <source-path> <output-directory> [options]\n\n"
-           "<source-path> may be a single .sfz file or a directory containing .sfz files.\n"
-           "When output-directory is omitted, generated Lua/build files are written beside the source .sfz file or flat into the source "
-           "directory.\n\n"
-           "Options:\n"
-           "  --recursive             Convert .sfz files below a source directory recursively.\n"
-           "  --overwrite             Replace existing generated Lua/build files.\n"
-           "  --name <name>           Override the layer and preset basename. Only valid when one .sfz file is converted.\n"
-           "  --help, -h              Show this help and exit.\n";
+    auto help = std::string{"Usage:\n"
+                            "  halionbridge convert sfz <source-path> [options]\n"
+                            "  halionbridge convert sfz <source-path> <output-directory> [options]\n\n"
+                            "<source-path> may be a single .sfz file or a directory containing .sfz files.\n"
+                            "When output-directory is omitted, generated Lua/build files are written beside the source .sfz file or flat "
+                            "into the source directory.\n\n"
+                            "Options:\n"};
+    help += commonConverterOptionsHelpText();
+    help += "  --recursive             Convert .sfz files below a source directory recursively.\n"
+            "  --overwrite             Replace existing generated Lua/build files.\n"
+            "  --name <name>           Override the layer and preset basename. Only valid when one .sfz file is converted.\n"
+            "  --help, -h              Show this help and exit.\n";
+    return help;
 }
 
 ConverterArgumentParseResult validateArguments(std::span<const std::string> args)
 {
+    const auto common = parseCommonConverterArguments(args);
+    if (common.result.exitCode != 0)
+        return common.result;
+
     auto result = ConverterArgumentParseResult{};
     std::vector<std::string> positional;
     auto recursive = false;
@@ -1386,9 +2072,9 @@ ConverterArgumentParseResult validateArguments(std::span<const std::string> args
         result.diagnostics.push_back(std::move(diagnostic));
     };
 
-    for (size_t i = 0; i < args.size(); ++i)
+    for (size_t i = 0; i < common.remainingArguments.size(); ++i)
     {
-        const auto& arg = args[i];
+        const auto& arg = common.remainingArguments[i];
 
         if (arg == "--help" || arg == "-h")
             return result;
@@ -1404,7 +2090,7 @@ ConverterArgumentParseResult validateArguments(std::span<const std::string> args
 
         if (arg == "--name")
         {
-            if (i + 1 >= args.size())
+            if (i + 1 >= common.remainingArguments.size())
             {
                 fail(ConverterArgumentErrorKind::syntax, makeError({}, "argument", "--name requires a value."));
                 return result;
@@ -1485,13 +2171,25 @@ ConverterArgumentParseResult validateArguments(std::span<const std::string> args
 ConverterResult runConverterWithContext(std::span<const std::string> args, const ConverterRunContext& context)
 {
     auto result = ConverterResult{};
+    const auto common = parseCommonConverterArguments(args);
+    if (common.result.exitCode != 0)
+    {
+        result.exitCode = common.result.exitCode;
+        result.diagnostics = common.result.diagnostics;
+        for (const auto& diagnostic : result.diagnostics)
+            context.report(diagnostic);
+        return result;
+    }
+
     auto options = ConversionOptions{};
     options.context = &context;
+    options.presetOutputType = common.presetOutputType;
+    options.presetTarget = common.presetTarget;
     std::vector<std::string> positional;
 
-    for (size_t i = 0; i < args.size(); ++i)
+    for (size_t i = 0; i < common.remainingArguments.size(); ++i)
     {
-        const auto& arg = args[i];
+        const auto& arg = common.remainingArguments[i];
         if (arg == "--help" || arg == "-h")
         {
             result.exitCode = 0;
@@ -1514,14 +2212,14 @@ ConverterResult runConverterWithContext(std::span<const std::string> args, const
 
         if (arg == "--name")
         {
-            if (i + 1 >= args.size())
+            if (i + 1 >= common.remainingArguments.size())
             {
                 result.diagnostics.push_back(makeError({}, "argument", "--name requires a value."));
                 context.report(result.diagnostics.back());
                 return result;
             }
 
-            options.name = args[++i];
+            options.name = common.remainingArguments[++i];
             continue;
         }
 
@@ -1592,6 +2290,12 @@ ConversionResult convertSource(const ConversionOptions& options)
         result.diagnostics.push_back(std::move(diagnostic));
         reportPendingDiagnostics();
     };
+
+    if (options.presetTarget == PresetTarget::halionSonic && options.presetOutputType == PresetOutputType::layer)
+    {
+        addDiagnostic(makeError({}, "preset-target-type", "HALion Sonic output requires program presets."));
+        return result;
+    }
 
     const auto sourcePath = configuredSourcePath(options);
     const auto outputDirectory =
@@ -1758,7 +2462,8 @@ ConversionResult convertSource(const ConversionOptions& options)
     {
         const auto baseName = safeFilenameStem(convertedFiles[i].sourceFile.stem().string());
         const auto moduleName = zeroPaddedIndex(i) + "_" + baseName + ".lua";
-        scripts.push_back(GeneratedLuaScript{moduleName, moduleName, buildLuaSource(convertedFiles[i])});
+        scripts.push_back(
+            GeneratedLuaScript{moduleName, moduleName, buildLuaSource(convertedFiles[i], options.presetOutputType, options.presetTarget)});
     }
 
     addDiagnostic(makeInfo(outputDirectory, "write-started",

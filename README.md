@@ -19,7 +19,7 @@ This makes scripted instrument builds practical while keeping the file-writing l
 5. Build scripts create HALion objects such as layers, zones, sample mappings, parameters, and presets.
 6. HALion saves the requested output presets and writes success or failure marker presets that halionbridge observes.
 
-For source formats such as SFZ, halionbridge can also generate the Lua build directory first. The generated Lua remains normal, inspectable build source that can be edited before running the HALion build.
+For source formats such as SFZ and Yamaha DX7 SysEx, halionbridge can also generate the Lua build directory first. The generated Lua remains normal, inspectable build source that can be edited before running the HALion build.
 
 ## What This Is
 
@@ -37,9 +37,11 @@ For source formats such as SFZ, halionbridge can also generate the Lua build dir
 ### Use Cases
 
 * **Programmatic Instrument Creation:** Build sample-mapped instruments—including layers, zones, key ranges, velocity ranges, sample assignments, and parameters—directly via Lua instead of manually assembling them in the HALion GUI.
-* **Automated Converter Workflows:** Generate `.vstpreset` files automatically from structured data (e.g., CSV databases) or existing source formats (like SFZ) by bridging them through Lua build scripts.
+* **Automated Converter Workflows:** Generate `.vstpreset` files automatically from structured data or existing source formats such as SFZ and Yamaha DX7 SysEx by bridging them through Lua build scripts.
 * **Reproducible Preset Libraries:** Treat HALion presets as reliable build artifacts that can be entirely regenerated from source Lua scripts and sample files.
 * **Preset Relocation:** Copy existing HALion `.vstpreset` trees and ask HALion to rewrite embedded sample path prefixes after moving a sample library.
+* **HALion-Side Preset Introspection:** Load one preset or a preset tree through HALion and export its Program Tree, parameter definitions, current values, display strings, and modulation rows as versioned JSON.
+* **Preset MIDI Rendering:** Load every selected preset into HALion, play one or more Standard MIDI Files offline, and write sibling stereo WAV previews with durable diagnostics.
 * **Metadata Batch Editing:** Export VSTPreset metadata to CSV, edit it in a spreadsheet or script, and apply it to copied preset files.
 * **CI and Headless Automation:** Execute scripted HALion builds seamlessly on build servers or CI pipelines without opening an audio device.
 * **Script Debugging:** Visually inspect scripted builds by using `--gui` or `--nokill` flags to keep the HALion GUI open after a run.
@@ -47,8 +49,11 @@ For source formats such as SFZ, halionbridge can also generate the Lua build dir
 ### Features
 
 * **Headless & Offline Processing Loop:** Runs as an embeddable standalone console app. It utilizes an offline manual processing loop to keep the HALion plugin alive while Lua scripts execute, completely bypassing the need for an active audio device.
-* **Native Format Conversion Setup:** Commands like `halionbridge convert sfz` parse source files or directories and generate a flat or explicitly routed `halionbridge` build directory. Users can review or edit these generated Lua scripts before triggering the final build.
+* **Native Format Conversion Setup:** Commands such as `halionbridge convert sfz` and `halionbridge convert dx7` parse source files or directories and generate a flat or explicitly routed `halionbridge` build directory. Users can review or edit these generated Lua scripts before triggering the final build.
 * **Preset Path Remapping:** `halionbridge remap-vstpresets` stages copied presets, lets HALion rewrite matching `SampleOsc.Filename` prefixes, and copies the remapped presets to a clean output directory.
+* **Preset Parameter Reports:** `halionbridge inspect-vstpresets` asks HALion itself to load each preset and writes a deterministic JSON report for converter validation and other inspection tooling.
+* **Batch Audio Preview Rendering:** `halionbridge render-vstpresets` renders the complete preset/MIDI matrix without opening an audio device, compensates HALion's reported latency, and supports resumable isolated workers.
+* **Macro-Page Injection Processing:** `halionbridge inject-macro-page` transactionally applies a macro page from a prepared Program donor to a tree of HALion Sonic Program presets while retaining each source Program's content, persistent root state, Quick Controls, relative path, and metadata.
 * **Preset Metadata CSV Editing:** `halionbridge vstpreset-metadata` reads and rewrites VST3 preset `Info` metadata offline, preserving the HALion program data in the preset file.
 * **Marker-Based Status Detection:** Tracks build progress and completion by waiting for HALion to write `.vstpreset` status markers into the build directory. Temporary progress markers are automatically cleaned up, while failure markers are preserved for diagnostics.
 * **Embedded Bootstrap:** Automatically applies the bundled HALion bootstrap `.vstpreset` internally, meaning users only ever need to pass their target build directory to the CLI.
@@ -57,8 +62,6 @@ For source formats such as SFZ, halionbridge can also generate the Lua build dir
 ## Usage
 
 Portable ZIP packages are provided for Windows x64, Windows ARM64, and macOS Universal (Apple Silicon and Intel, macOS 13.3 or newer). Extract the package and run its `halionbridge` executable; no installer or separate JUCE installation is needed. HALion 7 must be installed and activated for preset processing. On Windows ARM64, use an ARM64-compatible HALion installation.
-
-See [manual build workflows](DEVELOPMENT.md#github-actions) for selecting a branch and downloading build artifacts.
 
 Before running the generic builder, open HALion's **Options Editor**, go to **Scripting**, and make sure the HALion user scripts directory is listed in **Library Search Paths**:
 
@@ -70,7 +73,7 @@ halionbridge looks for the HALion 7 VST3 plugin at the normal Steinberg install 
 - Windows: `C:\Program Files\Common Files\VST3\Steinberg\HALion 7.vst3`
 - macOS: `/Library/Audio/Plug-Ins/VST3/Steinberg/HALion 7.vst3`
 
-The build directory must contain `halionbridge_build.lua` and the Lua build script files referenced from that file. You can find examples in `examples`. If you already have Lua build scripts in a directory, run `halionbridge init <directory>` to create a simple sorted `halionbridge_build.lua` for them. Review the generated file before building: `init` lists every top-level non-infrastructure `.lua` file, so helper modules that are required by build scripts but are not build entrypoints should be removed from the list. Converter-owned infrastructure helpers such as `halionbridge-sfz.lua` are excluded automatically.
+The build directory must contain `halionbridge_build.lua` and the Lua build script files referenced from that file. You can find examples in `examples`. If you already have Lua build scripts in a directory, run `halionbridge init <directory>` to create a simple sorted `halionbridge_build.lua` for them. Review the generated file before building: `init` lists every top-level non-infrastructure `.lua` file, so helper modules that are required by build scripts but are not build entrypoints should be removed from the list. Converter-owned infrastructure helpers such as `halionbridge-sfz.lua` and `halionbridge-dx7.lua` are excluded automatically.
 
 ```bash
 # Show command-line help
@@ -79,6 +82,10 @@ The build directory must contain `halionbridge_build.lua` and the Lua build scri
 # Show command-specific help
 ./halionbridge build --help
 ./halionbridge convert sfz --help
+./halionbridge convert dx7 --help
+./halionbridge inspect-vstpresets --help
+./halionbridge render-vstpresets --help
+./halionbridge inject-macro-page --help
 ./halionbridge vstpreset-metadata --help
 
 # Show the Git-derived build version
@@ -99,12 +106,58 @@ The build directory must contain `halionbridge_build.lua` and the Lua build scri
 # Include nested .sfz files below the source directory; generated Lua stays flat in the build root
 ./halionbridge convert sfz /path/to/sfz-source-directory --recursive
 
+# Request layer presets instead of the default program presets
+./halionbridge convert sfz /path/to/sfz-source-directory --preset-type layer
+
+# Target HALion Sonic program presets instead of HALion 7 program presets
+./halionbridge convert sfz /path/to/sfz-source-directory --preset-target halion-sonic
+
+# Generate one HALion preset build entrypoint for every voice in one DX7 SysEx bank
+./halionbridge convert dx7 /path/to/bank.syx /path/to/generated-dx7-build
+
+# Batch-convert every .syx file below a directory, including nested folders
+./halionbridge convert dx7 /path/to/dx7-library /path/to/generated-dx7-build --recursive
+
+# Request layer presets instead of the default program presets
+./halionbridge convert dx7 /path/to/bank.syx /path/to/generated-dx7-build --preset-type layer
+
+# Save HALion Sonic programs instead of the default HALion programs
+./halionbridge convert dx7 /path/to/bank.syx /path/to/generated-dx7-build --preset-target halion-sonic
+
+# Run the generated scripts in HALion and keep the nested preset library separate
+./halionbridge build /path/to/generated-dx7-build --output-directory /path/to/dx7-presets
+
 # Copy a preset tree and remap embedded sample path prefixes through HALion
 ./halionbridge remap-vstpresets \
   --input-directory /path/to/old-presets \
   --output-directory /path/to/remapped-presets \
   --old-root /path/to/old-samples \
   --new-root /path/to/new-samples
+
+# Load every preset through HALion and export its complete parameter surface
+./halionbridge inspect-vstpresets \
+  --input /path/to/presets \
+  --output-json /path/to/inspection.json \
+  --recursive
+
+# Render every selected preset with every MIDI file and write WAVs beside the presets
+./halionbridge render-vstpresets \
+  --input /path/to/presets \
+  --midi /path/to/classification-midi \
+  --recursive
+
+# Continue an interrupted default-settings render with explicit parallelism
+./halionbridge render-vstpresets \
+  --input /path/to/presets \
+  --midi /path/to/classification-midi \
+  --recursive --resume --jobs 2 --chunk-size 32
+
+# Apply a prepared Program-root macro donor to a preset tree
+./halionbridge inject-macro-page \
+  --input-directory /path/to/presets \
+  --output-directory /path/to/presets-with-macro \
+  --donor-preset /path/to/macro-donor.vstpreset \
+  --recursive
 
 # Export editable VSTPreset metadata to CSV
 ./halionbridge vstpreset-metadata export \
@@ -149,13 +202,38 @@ The build directory must contain `halionbridge_build.lua` and the Lua build scri
 
 Every halionbridge invocation starts by printing `halionbridge <version>`. Help screens and command-line argument errors use plain text below that header. Missing required arguments print the specific error and the relevant command help; valid command arguments that point to missing files or directories print only the focused validation error.
 
-The SFZ converter is a setup step: it generates normal Lua build files and does not launch HALion. Its source path can be a single `.sfz` file or a directory of `.sfz` files. When no output directory is passed, generated files are written beside the source `.sfz` file or flat into the source directory; otherwise they are written to the requested build directory. Existing generated files are refused unless `--overwrite` is supplied. Source names are converted to safe ASCII preset filenames; common musical accidentals such as `#` and `^` become readable words, and remaining duplicate preset names receive deterministic numeric suffixes. Generated build files are staged before commit so a write failure does not leave a half-updated build directory.
+The SFZ converter is a setup step: it generates normal Lua build files and does not launch HALion. Its source path can be a single `.sfz` file or a directory of `.sfz` files. When no output directory is passed, generated files are written beside the source `.sfz` file or flat into the source directory; otherwise they are written to the requested build directory. Converter output is saved as HALion program presets by default. Pass `--preset-type layer` to generate HALion layer presets, or `--preset-target halion-sonic` to generate HALion Sonic program presets. HALion Sonic layer output is rejected because this target is program-only. Existing generated files are refused unless `--overwrite` is supplied. Source names are converted to safe ASCII preset filenames; common musical accidentals such as `#` and `^` become readable words, and remaining duplicate preset names receive deterministic numeric suffixes. Generated build files are staged before commit so a write failure does not leave a half-updated build directory.
 
-Generated SFZ output includes an inspectable helper module, `halionbridge-sfz.lua`, plus one build entrypoint script per source `.sfz`. The current converter covers the common sample-mapping path: sample filenames, key/velocity ranges, root keys, playback ranges, sustain loops, gain, pan, static amplitude envelopes, static pitch/tuning, a simple static pitch-envelope subset, and rough static filter approximations. Unsupported or unverified SFZ features are reported as warnings instead of being silently treated as exact conversions. Detailed mapping notes and current parity limits live in `DEVELOPMENT.md`.
+Generated SFZ output includes an inspectable helper module, `halionbridge-sfz.lua`, plus one build entrypoint script per source `.sfz`. The current converter covers the common sample-mapping path: sample filenames, key/velocity ranges, root keys, playback ranges, sustain loops, gain, pan, key/velocity crossfades, static amplitude envelopes, static pitch/tuning, a simple static pitch LFO subset with selected wave shapes including square/pulse pitch LFOs, simple static pitch and filter envelope subsets, and rough static filter approximations. Unsupported or unverified SFZ features are reported as warnings instead of being silently treated as exact conversions. Detailed mapping notes and current parity limits live in `DEVELOPMENT.md`.
 
-Build scripts receive `ctx.output_dir`, which equals `ctx.script_dir` unless `--output-directory` is supplied. The builder's `ctx.save_preset()` wrapper redirects ordinary build-directory preset saves into `ctx.output_dir`, so generated SFZ builds and older scripts that save to `ctx.path_join(ctx.script_dir, "name.vstpreset")` can write their presets to a separate output tree without moving Lua source or samples.
+The DX7 converter is also an offline setup step. It accepts one Yamaha DX7 `.syx` file or a directory, scans nested folders only with `--recursive`, validates the selected input, and emits one readable Lua entrypoint per voice. It creates HALion program presets by default; use `--preset-type layer` when the HALion output should be loadable as layers, or `--preset-target halion-sonic` to save HALion Sonic programs instead. HALion Sonic layer output is rejected. Supported input includes Yamaha-framed 32-voice banks, exact 4,096-byte raw banks, framed single voices, and concatenated framed messages. By default, a checksum, framing, high-bit, or other structural error aborts the batch before any build output is written. Large mixed SysEx libraries can opt into `--continue-on-error`: halionbridge then skips unsupported or invalid messages and converts only independently framed, seven-bit, correctly sized, checksum-valid DX7 bank and single-voice messages. The command succeeds only when at least one voice is recovered.
+
+Out-of-range stored parameters are clamped to their documented legal maximum with a concise warning summary by default; use `--strict-parameters` to reject them. With both `--strict-parameters` and `--continue-on-error`, only the affected message is skipped. Every successful DX7 conversion writes `halionbridge_dx7_conversion_report.json` beside the generated build files with relative source paths, converted/skipped counts, byte offsets, message/voice ordinals, and original/normalized values. For example:
+
+```text
+halionbridge convert dx7 C:\Libraries\DX7 C:\Libraries\DX7-build --recursive --continue-on-error
+halionbridge build C:\Libraries\DX7-build --output-directory C:\Libraries\DX7-presets --build-chunk-size 1000 --no-timeout
+```
+
+Each generated DX7 entrypoint selects one of 32 embedded, algorithm-specific HALion Sonic-compatible FM Zone templates and records the complete normalized operator and global voice data. HALion and HALion Sonic targets use the same templates; the selected target controls the saved preset format. The later `halionbridge build` run loads a fresh template for every voice and writes nested `.vstpreset` output such as `source/01_BRASS_1.vstpreset`. A source file containing multiple bank messages adds `bank_001`, `bank_002`, and so on below its source-stem directory; the redundant `bank_001` level is omitted for an ordinary one-bank file. The converter never tries to set the FM algorithm through Lua. Generated presets explicitly disable inherited Main-section velocity settings and select HALion's third menu entry, **Squared Inverse** (`VelocityToLevelCurve=2`), before the source operator velocity sensitivities are applied. This deliberately replaces HALion's Linear importer default with the closest verified HALion approximation of the nonlinear DX7/OPS7 response; the original `0..100` FM oscillator velocity baseline and all source KVS values remain intact. HALion-backed comparison has verified algorithm topology, direct global fields, operator placement, key-level curve translation, LFO state, all persistent modulation-matrix parameter values for a 32-preset calibration bank, and the complete DX7 pitch-envelope level/rate transform against native FM Zone imports. Non-neutral pitch envelopes use the native five-point contour and cap calculated point durations at HALion's 30-second ceiling; the neutral source envelope explicitly replaces the templates' inherited pitch state with HALion's four-point neutral representation. For out-of-range source bytes, HALion may reject a bank before listing its programs; halionbridge instead applies the reported legal-maximum clamp, matching measured OPS7 recovery for `0..99` fields, detune, LFO waveform, and transpose. Generated builds may be large, so the ordinary build chunking options remain available. Exact parameter and audible parity should still be checked against HALion's native DX7 importer and a trusted DX7 reference before treating a converted library as final.
+
+Build scripts receive `ctx.output_dir`, which equals `ctx.script_dir` unless `--output-directory` is supplied. The builder's `ctx.save_preset()` wrapper redirects ordinary build-directory preset saves into `ctx.output_dir`, so generated converter builds and older scripts that save to `ctx.path_join(ctx.script_dir, "name.vstpreset")` can write their presets to a separate output tree without moving Lua source or samples. When a generated build includes `halionbridge_build_manifest.json`, halionbridge validates and creates its declared relative output directories below this effective output root before starting HALion.
 
 `remap-vstpresets` is for moved sample libraries. It scans the input directory recursively for `.vstpreset` files, works on temporary copies in HALion's user preset area, and leaves the input directory untouched. The output directory must be missing or empty; halionbridge refuses to merge into an existing tree. The command rewrites exact normalized path prefixes only, so choose `--old-root` and `--new-root` as directory roots, not partial filename fragments. If temporary cleanup fails after the remapped presets were copied, halionbridge prints a warning and the temporary staging directory can be deleted later.
+
+`inspect-vstpresets` is for parameter and structure analysis. It accepts one `.vstpreset` file or a directory, scans only the top level unless `--recursive` is supplied, and loads every selected preset through HALion's Lua `loadPreset()` API. The versioned JSON report records the Program Tree, mapping fields, parameter definitions, current values, display strings, and all 32 modulation-matrix rows for each Zone. Failed presets remain in the report and make the command return a failure status after the report is published. Existing reports are refused unless `--overwrite` is supplied. Because HALion is the decoder, this mode requires the installed HALion 7 VST3 and the same user-script search-path setup as a build; it does not infer parameters by reading opaque preset bytes directly.
+
+`render-vstpresets` is for reproducible audio previews and downstream classification. `--input` accepts one `.vstpreset` or a directory; preset directory traversal is top-level unless `--recursive` is supplied. Each repeatable `--midi` argument accepts one `.mid`/`.midi` file or a directory whose MIDI files are selected non-recursively. The command renders every selected preset/MIDI pair through HALion and writes `<preset-name>__<midi-name>.wav` beside the preset. Long names are shortened deterministically. Source presets and MIDI files are never modified.
+
+Output defaults to stereo 48 kHz, 24-bit PCM and ends at the MIDI duration. `--bit-depth` also accepts 16-bit PCM and 32-bit IEEE float; `--tail-seconds` adds release time. Before every MIDI file, the renderer clears held notes and MIDI controller residue, restores the VST3 preset, and allows 500 ms for preset activation. `--preset-settle-ms` changes this guard; zero disables the waiting period and emits a warning. Preparation audio is discarded, so the original MIDI timeline and WAV duration are unchanged. The guard is not a guarantee of readiness for every preset; audition a representative subset before a large render. The render path reports tempo and time signatures to HALion, compensates the plugin's reported latency, and applies no normalization, limiting, or dither. MIDI formats 0 and 1 are supported. Format 2, SysEx, Program Change, and bank-select CC 0/32 are rejected during preflight so a MIDI file cannot silently replace or reconfigure the selected preset.
+
+The default report is `halionbridge-render-report.jsonl` in a directory input, or `<preset-name>.render-report.jsonl` for a single-file input; `--report-jsonl` selects another location. Its adjacent `.manifest.json` binds the exact preset and MIDI hashes, render settings, and plugin path. Existing planned WAVs and control files are refused by default. `--resume` requires an exactly matching manifest and rerenders missing or structurally invalid WAVs; `--overwrite` atomically replaces the planned outputs. Isolated workers process 32 pairs per chunk by default, retry incomplete pairs once after a worker failure, and can run concurrently with `--jobs`. `--fail-fast` stops after the first failed pair. A conservative disk-space preflight estimates the complete unfinished render matrix; `--skip-disk-space-check` is available only when that check is unsuitable. Large libraries can produce millions of files, so test the selected MIDI set and storage estimate on a small preset subset first.
+
+Renders made before the MIDI-reset preparation change cannot be resumed by the current renderer. Keep old results for comparison and render copied presets into a separate directory, or explicitly use `--overwrite` when replacing the old audio is intended.
+
+`inject-macro-page` requires a `.vstpreset` donor that HALion loads as a Program and whose desired macro page is attached directly to that Program root. HALionScript cannot attach or identify a macro page directly, so the donor Program remains the saved root. The processor removes all donor children, moves every direct source Program child into that root, and dynamically replaces every persistent writable Program-root parameter plus all Quick Control values and assignments with source state. Donor children and donor sound-design state are therefore scaffolding and are intentionally discarded; users may prepare donors with ordinary extra content without that content leaking into outputs. Source and donor must expose the same persistent Program-root parameter schema, and unsupported structured values fail closed instead of producing an incomplete preset.
+
+Output is always a HALion Sonic Program. Every output is reloaded in a fresh HALion instance and compared with its source for Program name, ordered direct-child structure, all persistent Program-root values, and all assignments for QC 1 through 8, Sphere H/V, and Mod Wheel. The source VST3 `Info` metadata is then restored exactly. On Windows, staged preset access and metadata replacement support paths beyond the legacy `MAX_PATH` boundary, including the longer temporary metadata sidecar. The processor leaves the source tree untouched, preserves relative paths, stages outputs outside the final path, publishes only a complete validated tree, and supports hash-verified `--resume`. The macro XML and referenced images are not copied; keep them resolvable from the donor's attachment or package them separately. Because HALionScript cannot report macro-page identity, visually verify the requested page on a representative output before publishing a library.
 
 `vstpreset-metadata` is for spreadsheet-style metadata cleanup. `export` scans `.vstpreset` files, reads the VST3 `Info` XML metadata chunk, and writes a UTF-8 CSV with `filename_path`, `target_preset_name`, and editable metadata columns: `MediaAuthor`, `MediaLibraryManufacturerName`, `MediaLibraryName`, `MediaComment`, `MediaRating`, `MusicalArticulations`, `MusicalCategory`, `MusicalInstrument`, `MusicalMoods`, `MusicalProperties`, `MusicalStyle`, `MusicalSubStyle`, and `VST3UnitTypePath`. `apply` reads the CSV as UTF-8, matches rows by `filename_path`, uses `target_preset_name` as the output preset filename stem, removes filename characters that are not portable across Windows and macOS, rewrites only the VST3 metadata chunk, preserves the other preset chunks byte-for-byte, and writes copied presets to an empty output directory. Successful export/apply runs print an `Info:` summary with the number of processed presets and output path. Scanning is top-level only unless `--recursive` is supplied. Existing CSV files are refused unless `export --overwrite` is used. Apply mode is strict: every scanned preset must have one CSV row, every CSV row must match a scanned preset, and renamed output paths must be unique after sanitization. See `vstpreset-metadata/README.md` for field meanings and recommended values.
 
@@ -164,3 +242,11 @@ halionbridge prints timestamped console logs. The default log level is `info`, w
 Only one halionbridge build can run at a time for a user account. HALion resolves temporary runtime modules from the shared HALion user script directory, so a second overlapping run exits with a clear error instead of corrupting build output.
 
 Press Ctrl+C to stop a run. Conversion commands stop at converter checkpoints before writing more generated files. Normal headless HALion builds stop the active worker process and do not start later chunks. GUI and `--nokill` inspection runs remain cooperative so HALion can clean up normally.
+
+## Building From Source
+
+Source builds use C++23 and JUCE 9.0.6. Initialize the pinned Git submodules before building; see [DEVELOPMENT.md](DEVELOPMENT.md) for the Windows and macOS toolchain requirements and build commands. Prebuilt executables do not require a separate JUCE installation.
+
+## License And Notices
+
+halionbridge is distributed under the GNU Affero General Public License version 3; see `LICENSE`. Third-party attributions and packaged license locations are documented in `THIRD_PARTY_NOTICES.md`.

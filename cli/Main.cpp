@@ -73,6 +73,9 @@ void writeTopLevelHelp(std::ostream& output, const bool includeHeader = true)
            << "  halionbridge build <build-directory> [--output-directory <dir>] [options]\n"
            << "  halionbridge init <build-directory> [--overwrite]\n"
            << "  halionbridge remap-vstpresets --input-directory <dir> --output-directory <dir> --old-root <path> --new-root <path>\n"
+           << "  halionbridge inspect-vstpresets --input <file-or-directory> --output-json <report.json> [options]\n"
+           << "  halionbridge render-vstpresets --input <file-or-directory> --midi <file-or-directory> [options]\n"
+           << "  halionbridge inject-macro-page --input-directory <dir> --output-directory <dir> --donor-preset <file> [options]\n"
            << "  halionbridge vstpreset-metadata export --input-directory <dir> --metadata-csv <file> [options]\n"
            << "  halionbridge vstpreset-metadata apply --input-directory <dir> --metadata-csv <file> --output-directory <dir> [options]\n"
 #if HALIONBRIDGE_ENABLE_CONVERTERS
@@ -101,6 +104,31 @@ void writeTopLevelHelp(std::ostream& output, const bool includeHeader = true)
            << "  --new-root <path>      New sample path prefix.\n"
            << "  --preset-plugin-code <H7|HS>\n"
            << "                          HALion savePreset plugin code for remapped presets. Defaults to H7.\n"
+           << "\n"
+           << "VSTPreset inspection command:\n"
+           << "  inspect-vstpresets      Load presets through HALion and write a versioned JSON parameter report.\n"
+           << "  --input <path>          One .vstpreset file or a directory scanned non-recursively by default.\n"
+           << "  --output-json <file>    Destination .json report.\n"
+           << "  --recursive             Include subdirectories when --input is a directory.\n"
+           << "  --overwrite             Replace an existing report file.\n"
+           << "\n"
+           << "VSTPreset MIDI render command:\n"
+           << "  render-vstpresets       Render every selected preset/MIDI pair to a sibling stereo WAV.\n"
+           << "  --input <path>          One .vstpreset file or a directory scanned non-recursively by default.\n"
+           << "  --midi <path>           Repeatable MIDI file or non-recursive MIDI directory input.\n"
+           << "  --recursive             Include preset subdirectories.\n"
+           << "  --resume                Resume an exact matching manifest and verify completed WAV files.\n"
+           << "  --overwrite             Replace planned WAV outputs and render-report control files.\n"
+           << "\n"
+           << "Macro-page injection command:\n"
+           << "  inject-macro-page      Add a donor macro page to HALion Sonic Program presets.\n"
+           << "  --input-directory <d>  Directory scanned non-recursively by default.\n"
+           << "  --output-directory <d> New directory published only after every preset succeeds.\n"
+           << "  --donor-preset <file>  Program preset carrying the target macro page; its root is retained.\n"
+           << "  --recursive             Include subdirectories and preserve their relative structure.\n"
+           << "  --resume                Resume the exact interrupted run from its verified work directory.\n"
+           << "  --chunk-size <n>        Presets per isolated HALion invocation. Defaults to 1000.\n"
+           << "  --fail-fast             Stop after the first incomplete or failed chunk.\n"
            << "\n"
            << "VSTPreset metadata command:\n"
            << "  vstpreset-metadata export\n"
@@ -213,6 +241,109 @@ void printRemapVstPresetsHelp()
     writeRemapVstPresetsHelp(std::cout);
 }
 
+void writeInspectVstPresetsHelp(std::ostream& output, const bool includeHeader = true)
+{
+    if (includeHeader)
+        writeVersionHeader(output);
+
+    output << (includeHeader ? "\n" : "") << "Usage:\n"
+           << "  halionbridge inspect-vstpresets --input <file-or-directory> --output-json <report.json> [options]\n"
+           << "\n"
+           << "Required options:\n"
+           << "  --input <path>             One .vstpreset file or a directory.\n"
+           << "  --output-json <file>       Destination for the versioned JSON inspection report.\n"
+           << "\n"
+           << "Inspection options:\n"
+           << "  --recursive                Include subdirectories when --input is a directory.\n"
+           << "  --overwrite                Replace an existing report file.\n"
+           << "\n"
+           << "Runtime options:\n"
+           << "  --plugin <path>            Override the HALion 7 VST3 path.\n"
+           << "  --timeout-seconds <n>      Completion timeout. Defaults to 3600 seconds.\n"
+           << "  --no-timeout               Wait indefinitely.\n"
+           << "  --gui                      Use JUCE's GUI-capable VST3 host format and show HALion's editor.\n"
+           << "  --nokill                   Keep HALion loaded after completion or failure for inspection.\n"
+           << "  --force-scan               Force VST3 plugin scanning instead of using the embedded class ID shortcut.\n";
+}
+
+void printInspectVstPresetsHelp()
+{
+    writeInspectVstPresetsHelp(std::cout);
+}
+
+void writeRenderVstPresetsHelp(std::ostream& output, const bool includeHeader = true)
+{
+    if (includeHeader)
+        writeVersionHeader(output);
+
+    output << (includeHeader ? "\n" : "") << "Usage:\n"
+           << "  halionbridge render-vstpresets --input <file-or-directory> --midi <file-or-directory> [options]\n"
+           << "\n"
+           << "Required options:\n"
+           << "  --input <path>             One .vstpreset file or a directory.\n"
+           << "  --midi <path>              Repeatable .mid/.midi file or a non-recursive directory.\n"
+           << "\n"
+           << "Selection and output:\n"
+           << "  --recursive                Include preset subdirectories.\n"
+           << "  --report-jsonl <file>      JSONL diagnostics report; a deterministic default is used otherwise.\n"
+           << "  --resume                   Resume an exact matching manifest and structurally verify completed WAVs.\n"
+           << "  --overwrite                Atomically replace planned outputs.\n"
+           << "  --skip-disk-space-check    Skip the conservative free-space preflight.\n"
+           << "\n"
+           << "Audio:\n"
+           << "  --sample-rate <n>          Output sample rate. Defaults to 48000.\n"
+           << "  --bit-depth <16|24|32>     PCM 16/24-bit or IEEE float 32-bit. Defaults to 24.\n"
+           << "  --tail-seconds <seconds>   Render beyond the MIDI end. Defaults to 0.\n"
+           << "  --preset-settle-ms <ms>    Preset activation guard before each MIDI file. Defaults to 500.\n"
+           << "\n"
+           << "Runtime:\n"
+           << "  --chunk-size <n>           Render pairs per isolated work unit. Defaults to 32.\n"
+           << "  --jobs <n>                 Requested render workers. Defaults to 1.\n"
+           << "  --fail-fast                Stop after the first failed pair.\n"
+           << "  --plugin <path>            Override the HALion 7 VST3 path.\n"
+           << "  --timeout-seconds <n>      Completion timeout. Defaults to 3600 seconds.\n"
+           << "  --no-timeout               Wait indefinitely.\n"
+           << "  --gui                      Use JUCE's GUI-capable VST3 host format; requires --jobs 1.\n"
+           << "  --force-scan               Force VST3 scanning instead of the embedded class ID shortcut.\n";
+}
+
+void printRenderVstPresetsHelp()
+{
+    writeRenderVstPresetsHelp(std::cout);
+}
+
+void writeInjectMacroPageHelp(std::ostream& output, const bool includeHeader = true)
+{
+    if (includeHeader)
+        writeVersionHeader(output);
+
+    output << (includeHeader ? "\n" : "") << "Usage:\n"
+           << "  halionbridge inject-macro-page --input-directory <dir> --output-directory <dir> --donor-preset <file> [options]\n"
+           << "\n"
+           << "Required options:\n"
+           << "  --input-directory <dir>  Directory containing source Program .vstpreset files.\n"
+           << "  --output-directory <dir> New destination directory. It must not already exist.\n"
+           << "  --donor-preset <file>    Program .vstpreset carrying the target macro page.\n"
+           << "\n"
+           << "Injection options:\n"
+           << "  --recursive              Include subdirectories and preserve their relative paths.\n"
+           << "  --resume                 Resume a matching interrupted run after hash verification.\n"
+           << "  --chunk-size <n>         Presets per isolated HALion invocation. Defaults to 1000.\n"
+           << "  --fail-fast              Stop after the first incomplete or failed chunk.\n"
+           << "\n"
+           << "Runtime options:\n"
+           << "  --plugin <path>          Override the HALion 7 VST3 path.\n"
+           << "  --timeout-seconds <n>    Per-invocation completion timeout. Defaults to 3600 seconds.\n"
+           << "  --no-timeout             Wait indefinitely.\n"
+           << "  --gui                    Use JUCE's GUI-capable VST3 host format and show HALion's editor.\n"
+           << "  --force-scan             Force VST3 plugin scanning instead of using the embedded class ID shortcut.\n";
+}
+
+void printInjectMacroPageHelp()
+{
+    writeInjectMacroPageHelp(std::cout);
+}
+
 void writeVstPresetMetadataHelp(std::ostream& output, const bool includeHeader = true)
 {
     if (includeHeader)
@@ -295,6 +426,7 @@ bool isInternalWorkerCommand(const juce::StringArray& args)
 
     const auto command = halionbridge::detail::classifyCliCommand(commandArgs);
     return command == halionbridge::detail::CliCommandKind::buildWorker ||
+           command == halionbridge::detail::CliCommandKind::renderVstPresetsWorker ||
            command == halionbridge::detail::CliCommandKind::scanPluginWorker;
 }
 
@@ -620,6 +752,24 @@ int main(int argc, char* argv[])
         return 0;
     }
 
+    if (juceArgs.size() > 0 && juceArgs[0] == "inspect-vstpresets" && hasHelpArgument(juceArgs, 1))
+    {
+        printInspectVstPresetsHelp();
+        return 0;
+    }
+
+    if (juceArgs.size() > 0 && juceArgs[0] == "render-vstpresets" && hasHelpArgument(juceArgs, 1))
+    {
+        printRenderVstPresetsHelp();
+        return 0;
+    }
+
+    if (juceArgs.size() > 0 && juceArgs[0] == "inject-macro-page" && hasHelpArgument(juceArgs, 1))
+    {
+        printInjectMacroPageHelp();
+        return 0;
+    }
+
     if (juceArgs.size() > 0 && juceArgs[0] == "vstpreset-metadata" && hasHelpArgument(juceArgs, 1))
     {
         const auto metadataArgs = std::span<const std::string>(args.data() + 1, args.size() - 1);
@@ -720,6 +870,9 @@ int main(int argc, char* argv[])
 #endif
 
     auto parsedRemapOptions = std::optional<halionbridge::VstPresetRemapOptions>{};
+    auto parsedInspectionOptions = std::optional<halionbridge::VstPresetInspectionOptions>{};
+    auto parsedMacroPageOptions = std::optional<halionbridge::VstPresetMacroPageInjectionOptions>{};
+    auto parsedRenderOptions = std::optional<halionbridge::VstPresetRenderOptions>{};
     auto parsedBuildOptions = std::optional<halionbridge::AppOptions>{};
 
     if (command == halionbridge::detail::CliCommandKind::remapVstPresets)
@@ -737,6 +890,63 @@ int main(int argc, char* argv[])
         }
 
         parsedRemapOptions = std::move(*parseResult.options);
+        writeVersionHeader(std::cout);
+        std::cout << "\n";
+        halionbridge::log::configureFromEnvironment();
+    }
+    else if (command == halionbridge::detail::CliCommandKind::injectMacroPage)
+    {
+        const auto injectionArgs = std::vector<std::string>(args.begin() + 1, args.end());
+        auto parseResult = halionbridge::detail::parseVstPresetMacroPageInjectionOptionsDetailed(injectionArgs);
+        if (!parseResult.options)
+        {
+            writeVersionHeader(std::cerr);
+            std::cerr << "\n";
+            writeCliDiagnostics(std::cerr, parseResult.diagnostics);
+            if (parseResult.errorKind == halionbridge::detail::CliParseErrorKind::syntax)
+                writeInjectMacroPageHelp(std::cerr, false);
+            return 1;
+        }
+
+        parsedMacroPageOptions = std::move(*parseResult.options);
+        writeVersionHeader(std::cout);
+        std::cout << "\n";
+        halionbridge::log::configureFromEnvironment();
+    }
+    else if (command == halionbridge::detail::CliCommandKind::inspectVstPresets)
+    {
+        const auto inspectionArgs = std::vector<std::string>(args.begin() + 1, args.end());
+        auto parseResult = halionbridge::detail::parseVstPresetInspectionOptionsDetailed(inspectionArgs);
+        if (!parseResult.options)
+        {
+            writeVersionHeader(std::cerr);
+            std::cerr << "\n";
+            writeCliDiagnostics(std::cerr, parseResult.diagnostics);
+            if (parseResult.errorKind == halionbridge::detail::CliParseErrorKind::syntax)
+                writeInspectVstPresetsHelp(std::cerr, false);
+            return 1;
+        }
+
+        parsedInspectionOptions = std::move(*parseResult.options);
+        writeVersionHeader(std::cout);
+        std::cout << "\n";
+        halionbridge::log::configureFromEnvironment();
+    }
+    else if (command == halionbridge::detail::CliCommandKind::renderVstPresets)
+    {
+        const auto renderArgs = std::vector<std::string>(args.begin() + 1, args.end());
+        auto parseResult = halionbridge::detail::parseVstPresetRenderOptionsDetailed(renderArgs);
+        if (!parseResult.options)
+        {
+            writeVersionHeader(std::cerr);
+            std::cerr << "\n";
+            writeCliDiagnostics(std::cerr, parseResult.diagnostics);
+            if (parseResult.errorKind == halionbridge::detail::CliParseErrorKind::syntax)
+                writeRenderVstPresetsHelp(std::cerr, false);
+            return 1;
+        }
+
+        parsedRenderOptions = std::move(*parseResult.options);
         writeVersionHeader(std::cout);
         std::cout << "\n";
         halionbridge::log::configureFromEnvironment();
@@ -809,6 +1019,25 @@ int main(int argc, char* argv[])
         return exitCode;
     }
 
+    if (command == halionbridge::detail::CliCommandKind::renderVstPresetsWorker)
+    {
+        auto options = halionbridge::detail::parseVstPresetRenderWorkerOptions(args);
+        if (!options)
+        {
+            juce::Logger::setCurrentLogger(nullptr);
+            halionbridge::log::flush();
+            return 1;
+        }
+
+        const auto executableFile = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+        options->executableFile = halionbridge::detail::toStdPath(executableFile);
+        halionbridge::Bridge app;
+        const auto result = app.renderVstPresetsDetailed(*options);
+        juce::Logger::setCurrentLogger(nullptr);
+        halionbridge::log::flush();
+        return result == halionbridge::RunResult::success ? 0 : 1;
+    }
+
     if (command == halionbridge::detail::CliCommandKind::remapVstPresets)
     {
         jassert(parsedRemapOptions.has_value());
@@ -824,6 +1053,90 @@ int main(int argc, char* argv[])
                 halionbridge::log::warn("halionbridge preset remap stopped by user request.");
             else
                 halionbridge::log::error("Failed to run halionbridge preset remap.");
+
+            juce::Logger::setCurrentLogger(nullptr);
+            halionbridge::log::flush();
+            return 1;
+        }
+
+        juce::Logger::setCurrentLogger(nullptr);
+        halionbridge::log::flush();
+        return 0;
+    }
+
+    if (command == halionbridge::detail::CliCommandKind::inspectVstPresets)
+    {
+        jassert(parsedInspectionOptions.has_value());
+
+        const auto executableFile = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+        parsedInspectionOptions->executableFile = halionbridge::detail::toStdPath(executableFile);
+
+        halionbridge::Bridge app;
+        const auto runResult = app.inspectVstPresetsDetailed(*parsedInspectionOptions);
+        if (runResult != halionbridge::RunResult::success)
+        {
+            if (runResult == halionbridge::RunResult::stopped)
+                halionbridge::log::warn("halionbridge VSTPreset inspection stopped by user request.");
+            else if (runResult == halionbridge::RunResult::inspectionFailed)
+                halionbridge::log::error("VSTPreset inspection completed with one or more failed presets.");
+            else
+                halionbridge::log::error("Failed to run halionbridge VSTPreset inspection.");
+
+            juce::Logger::setCurrentLogger(nullptr);
+            halionbridge::log::flush();
+            return 1;
+        }
+
+        juce::Logger::setCurrentLogger(nullptr);
+        halionbridge::log::flush();
+        return 0;
+    }
+
+    if (command == halionbridge::detail::CliCommandKind::injectMacroPage)
+    {
+        jassert(parsedMacroPageOptions.has_value());
+
+        const auto executableFile = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+        parsedMacroPageOptions->executableFile = halionbridge::detail::toStdPath(executableFile);
+
+        halionbridge::Bridge app;
+        const auto runResult = app.injectMacroPageDetailed(*parsedMacroPageOptions);
+        if (runResult != halionbridge::RunResult::success)
+        {
+            if (runResult == halionbridge::RunResult::stopped)
+                halionbridge::log::warn("halionbridge macro-page injection stopped by user request.");
+            else if (runResult == halionbridge::RunResult::macroPageInjectionFailed)
+                halionbridge::log::error("Macro-page injection completed with one or more presets still pending.");
+            else
+                halionbridge::log::error("Failed to run halionbridge macro-page injection.");
+
+            juce::Logger::setCurrentLogger(nullptr);
+            halionbridge::log::flush();
+            return 1;
+        }
+
+        juce::Logger::setCurrentLogger(nullptr);
+        halionbridge::log::flush();
+        return 0;
+    }
+
+    if (command == halionbridge::detail::CliCommandKind::renderVstPresets)
+    {
+        jassert(parsedRenderOptions.has_value());
+
+        const auto executableFile = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+        parsedRenderOptions->executableFile = halionbridge::detail::toStdPath(executableFile);
+
+        halionbridge::Bridge app;
+        const auto runResult = app.renderVstPresetsDetailed(*parsedRenderOptions);
+        if (runResult != halionbridge::RunResult::success)
+        {
+            if (runResult == halionbridge::RunResult::stopped)
+                halionbridge::log::warn("halionbridge VSTPreset MIDI rendering stopped by user request.");
+            else if (runResult == halionbridge::RunResult::renderFailed)
+                halionbridge::log::error("VSTPreset MIDI rendering completed with one or more failed pairs.");
+            else
+                halionbridge::log::error("Failed to run halionbridge VSTPreset MIDI rendering.");
 
             juce::Logger::setCurrentLogger(nullptr);
             halionbridge::log::flush();

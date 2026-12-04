@@ -359,7 +359,7 @@ bool rangeFits(const std::size_t totalSize, const std::uint64_t offset, const st
 
 bool readBinaryFile(const std::filesystem::path& path, std::vector<std::byte>& bytes, std::string& error)
 {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(toFilesystemAccessPath(path), std::ios::binary);
     if (!stream)
     {
         error = "Could not open preset file: " + path.string();
@@ -645,10 +645,79 @@ bool writeBinaryFileAtomically(const std::filesystem::path& destination, const s
     return true;
 }
 
-std::vector<std::byte> rebuildPresetWithInfoChunk(const VstPresetContainer& container, const std::string& infoXml)
+bool replaceBinaryFileAtomically(const std::filesystem::path& destination, const std::vector<std::byte>& bytes, std::string& error)
+{
+    auto filesystemError = std::error_code{};
+#if JUCE_WINDOWS
+    const auto filesystemDestination = toFilesystemAccessPath(destination);
+#else
+    const auto& filesystemDestination = destination;
+#endif
+    const auto destinationStatus = std::filesystem::symlink_status(filesystemDestination, filesystemError);
+    if (filesystemError || std::filesystem::is_symlink(destinationStatus) || !std::filesystem::is_regular_file(destinationStatus))
+    {
+        error = "Transformed preset is missing, not regular, or symlinked: " + destination.string();
+        return false;
+    }
+
+    const auto temporary = makeVstPresetInfoReplacementTemporaryPath(destination);
+#if JUCE_WINDOWS
+    const auto filesystemTemporary = toFilesystemAccessPath(temporary);
+#else
+    const auto& filesystemTemporary = temporary;
+#endif
+    const auto temporaryStatus = std::filesystem::symlink_status(filesystemTemporary, filesystemError);
+    if (temporaryStatus.type() != std::filesystem::file_type::not_found)
+    {
+        if (filesystemError || std::filesystem::is_symlink(temporaryStatus) || !std::filesystem::is_regular_file(temporaryStatus) ||
+            !std::filesystem::remove(filesystemTemporary, filesystemError) || filesystemError)
+        {
+            error = "Metadata replacement sidecar is not a removable regular file: " + temporary.string();
+            return false;
+        }
+    }
+    filesystemError.clear();
+    {
+        auto stream = std::ofstream(filesystemTemporary, std::ios::binary | std::ios::trunc);
+        if (!stream)
+        {
+            error = "Could not create temporary preset: " + temporary.string();
+            return false;
+        }
+        if (!bytes.empty())
+            stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        stream.flush();
+        if (!stream)
+        {
+            error = "Could not write temporary preset: " + temporary.string();
+            stream.close();
+            std::filesystem::remove(filesystemTemporary, filesystemError);
+            return false;
+        }
+    }
+
+#if JUCE_WINDOWS
+    const auto replaced =
+        ReplaceFileW(filesystemDestination.c_str(), filesystemTemporary.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr);
+    if (!replaced)
+        filesystemError = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+#else
+    std::filesystem::rename(temporary, destination, filesystemError);
+#endif
+    if (filesystemError)
+    {
+        error = "Could not replace transformed preset " + destination.string() + ": " + filesystemError.message();
+        auto cleanupError = std::error_code{};
+        std::filesystem::remove(filesystemTemporary, cleanupError);
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::byte> rebuildPresetWithInfoChunk(const VstPresetContainer& container, const std::optional<std::string>& infoXml)
 {
     std::vector<std::byte> output;
-    output.reserve(container.bytes.size() + infoXml.size() + 128);
+    output.reserve(container.bytes.size() + (infoXml ? infoXml->size() : 0) + 128);
     appendText(output, "VST3");
     appendU32(output, kVstPresetFormatVersion);
     appendText(output, std::string_view(container.classId.data(), container.classId.size()));
@@ -670,13 +739,13 @@ std::vector<std::byte> rebuildPresetWithInfoChunk(const VstPresetContainer& cont
         outputEntries.push_back(rewritten);
     }
 
-    if (!infoXml.empty())
+    if (infoXml)
     {
         ChunkEntry infoEntry;
         infoEntry.id = "Info";
         infoEntry.offset = output.size();
-        infoEntry.size = infoXml.size();
-        appendText(output, infoXml);
+        infoEntry.size = infoXml->size();
+        appendText(output, *infoXml);
         outputEntries.push_back(infoEntry);
     }
 
@@ -710,7 +779,7 @@ bool rewritePresetMetadata(const std::filesystem::path& source, const std::files
         return false;
     }
 
-    const auto outputBytes = rebuildPresetWithInfoChunk(container, updatedXml);
+    const auto outputBytes = rebuildPresetWithInfoChunk(container, std::optional<std::string>{std::move(updatedXml)});
     return writeBinaryFileAtomically(destination, outputBytes, error);
 }
 
@@ -1163,6 +1232,48 @@ int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiag
 }
 
 } // namespace
+
+std::filesystem::path makeVstPresetInfoReplacementTemporaryPath(const std::filesystem::path& destination)
+{
+    auto result = destination;
+    result += ".halionbridge-info.tmp";
+    return result;
+}
+
+bool readVstPresetInfoChunk(const std::filesystem::path& preset, std::optional<std::string>& info, std::string& error)
+{
+    auto container = VstPresetContainer{};
+    if (!parseVstPresetContainer(preset, container, error))
+        return false;
+    info = std::move(container.infoXml);
+    return true;
+}
+
+bool restoreVstPresetInfoChunk(const std::filesystem::path& sourcePreset, const std::filesystem::path& transformedPreset,
+                               std::string& error)
+{
+    auto source = VstPresetContainer{};
+    if (!parseVstPresetContainer(sourcePreset, source, error))
+        return false;
+
+    auto transformed = VstPresetContainer{};
+    if (!parseVstPresetContainer(transformedPreset, transformed, error))
+        return false;
+
+    const auto bytes = rebuildPresetWithInfoChunk(transformed, source.infoXml);
+    if (!replaceBinaryFileAtomically(transformedPreset, bytes, error))
+        return false;
+
+    auto verification = VstPresetContainer{};
+    if (!parseVstPresetContainer(transformedPreset, verification, error))
+        return false;
+    if (verification.infoXml != source.infoXml)
+    {
+        error = "Transformed preset metadata verification failed: " + transformedPreset.string();
+        return false;
+    }
+    return true;
+}
 
 std::vector<std::string> vstPresetMetadataFieldNames()
 {

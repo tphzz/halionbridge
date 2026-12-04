@@ -14,6 +14,9 @@
 #include "halionbridge_converters/BuildDirectoryEmitter.h"
 #include "halionbridge_converters/Converter.h"
 #include "halionbridge_converters/sfz/SfzConverter.h"
+#if defined(HALIONBRIDGE_ENABLE_CONVERTER_DX7) && HALIONBRIDGE_ENABLE_CONVERTER_DX7
+#include "halionbridge_converters/dx7/Dx7Converter.h"
+#endif
 #endif
 #include <juce_core/juce_core.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -449,6 +452,7 @@ class BridgeTests : public juce::UnitTest
             expect(classify({"init", "C:/build"}) == halionbridge::detail::CliCommandKind::init);
             expect(classify({"convert", "sfz"}) == halionbridge::detail::CliCommandKind::convert);
             expect(classify({"remap-vstpresets"}) == halionbridge::detail::CliCommandKind::remapVstPresets);
+            expect(classify({"inspect-vstpresets"}) == halionbridge::detail::CliCommandKind::inspectVstPresets);
             expect(classify({"vstpreset-metadata"}) == halionbridge::detail::CliCommandKind::vstPresetMetadata);
             expect(classify({"--halionbridge-build-worker", "C:/build"}) == halionbridge::detail::CliCommandKind::buildWorker);
             expect(classify({"--halionbridge-scan-plugin"}) == halionbridge::detail::CliCommandKind::scanPluginWorker);
@@ -1063,7 +1067,8 @@ class BridgeTests : public juce::UnitTest
                   halionbridge::RunResult::runtimeSetupFailed, halionbridge::RunResult::anotherInstanceRunning,
                   halionbridge::RunResult::pluginNotFound, halionbridge::RunResult::pluginLoadFailed,
                   halionbridge::RunResult::startupStopped, halionbridge::RunResult::presetApplyFailed, halionbridge::RunResult::buildFailed,
-                  halionbridge::RunResult::stopped, halionbridge::RunResult::timedOut, halionbridge::RunResult::cleanupFailed})
+                  halionbridge::RunResult::stopped, halionbridge::RunResult::timedOut, halionbridge::RunResult::cleanupFailed,
+                  halionbridge::RunResult::inspectionFailed, halionbridge::RunResult::macroPageInjectionFailed})
             {
                 const auto exitCode = halionbridge::detail::runResultToBuildWorkerExitCode(result);
                 const auto mapped = halionbridge::detail::buildWorkerExitCodeToRunResult(exitCode);
@@ -1198,10 +1203,12 @@ class BridgeTests : public juce::UnitTest
             expect(tempDir.getChildFile("halionbridge_builder.lua").replaceWithText("return {}"));
             expect(tempDir.getChildFile("builder_bootstrap.lua").replaceWithText("return {}"));
             expect(tempDir.getChildFile("halionbridge-sfz.lua").replaceWithText("return {}"));
+            expect(tempDir.getChildFile("halionbridge-dx7.lua").replaceWithText("return {}"));
             expect(tempDir.getChildFile("HALIONBRIDGE_RUNTIME.lua").replaceWithText("return {}"));
             expect(tempDir.getChildFile("HALIONBRIDGE_BUILDER.lua").replaceWithText("return {}"));
             expect(tempDir.getChildFile("BUILDER_BOOTSTRAP.lua").replaceWithText("return {}"));
             expect(tempDir.getChildFile("HALIONBRIDGE-SFZ.lua").replaceWithText("return {}"));
+            expect(tempDir.getChildFile("HALIONBRIDGE-DX7.lua").replaceWithText("return {}"));
             expect(tempDir.getChildFile("nested").createDirectory());
             expect(tempDir.getChildFile("nested").getChildFile("000_nested.lua").replaceWithText("return {}"));
 
@@ -1222,10 +1229,12 @@ class BridgeTests : public juce::UnitTest
             expect(!contains(generatedNames, "halionbridge_builder.lua"));
             expect(!contains(generatedNames, "builder_bootstrap.lua"));
             expect(!contains(generatedNames, "halionbridge-sfz.lua"));
+            expect(!contains(generatedNames, "halionbridge-dx7.lua"));
             expect(!contains(generatedNames, "HALIONBRIDGE_RUNTIME.lua"));
             expect(!contains(generatedNames, "HALIONBRIDGE_BUILDER.lua"));
             expect(!contains(generatedNames, "BUILDER_BOOTSTRAP.lua"));
             expect(!contains(generatedNames, "HALIONBRIDGE-SFZ.lua"));
+            expect(!contains(generatedNames, "HALIONBRIDGE-DX7.lua"));
             expect(!contains(generatedNames, "000_nested.lua"));
 
             tempDir.deleteRecursively();
@@ -1238,6 +1247,7 @@ class BridgeTests : public juce::UnitTest
             expect(tempDir.getChildFile("001_first.lua").replaceWithText("return {}"));
             expect(tempDir.getChildFile("helper.lua").replaceWithText("return {}"));
             expect(tempDir.getChildFile("halionbridge-sfz.lua").replaceWithText("return {}"));
+            expect(tempDir.getChildFile("halionbridge-dx7.lua").replaceWithText("return {}"));
 
             auto result = halionbridge::detail::runInitCommand(juce::StringArray{"init"});
             expectEquals(result.exitCode, 1);
@@ -1265,6 +1275,7 @@ class BridgeTests : public juce::UnitTest
             expect(tempDir.getChildFile("halionbridge_build.lua").existsAsFile());
             expect(tempDir.getChildFile("halionbridge_build.lua").loadFileAsString().contains("helper.lua"));
             expect(!tempDir.getChildFile("halionbridge_build.lua").loadFileAsString().contains("halionbridge-sfz.lua"));
+            expect(!tempDir.getChildFile("halionbridge_build.lua").loadFileAsString().contains("halionbridge-dx7.lua"));
 
             result = halionbridge::detail::runInitCommand(juce::StringArray{"init", tempDir.getFullPathName()});
             expectEquals(result.exitCode, 1);
@@ -1321,6 +1332,74 @@ class BridgeTests : public juce::UnitTest
         }
 
 #if HALIONBRIDGE_ENABLE_CONVERTERS
+        beginTest("Converter Options - preset output type and target are shared and defensive");
+        {
+            const auto defaults =
+                halionbridge::converters::parseCommonConverterArguments(std::vector<std::string>{"source", "output", "--recursive"});
+            expectEquals(defaults.result.exitCode, 0);
+            expect(defaults.presetOutputType == halionbridge::converters::PresetOutputType::program);
+            expect(defaults.presetTarget == halionbridge::converters::PresetTarget::halion);
+            expectEquals(static_cast<int>(defaults.remainingArguments.size()), 3);
+
+            const auto explicitProgram =
+                halionbridge::converters::parseCommonConverterArguments(std::vector<std::string>{"source", "--preset-type", "program"});
+            expectEquals(explicitProgram.result.exitCode, 0);
+            expect(explicitProgram.presetOutputType == halionbridge::converters::PresetOutputType::program);
+            expectEquals(static_cast<int>(explicitProgram.remainingArguments.size()), 1);
+
+            const auto layer = halionbridge::converters::parseCommonConverterArguments(
+                std::vector<std::string>{"source", "--preset-type", "layer", "--overwrite"});
+            expectEquals(layer.result.exitCode, 0);
+            expect(layer.presetOutputType == halionbridge::converters::PresetOutputType::layer);
+            expectEquals(static_cast<int>(layer.remainingArguments.size()), 2);
+            expectEquals(layer.remainingArguments[0], std::string{"source"});
+            expectEquals(layer.remainingArguments[1], std::string{"--overwrite"});
+
+            const auto sonic = halionbridge::converters::parseCommonConverterArguments(
+                std::vector<std::string>{"source", "--preset-target", "halion-sonic", "--overwrite"});
+            expectEquals(sonic.result.exitCode, 0);
+            expect(sonic.presetOutputType == halionbridge::converters::PresetOutputType::program);
+            expect(sonic.presetTarget == halionbridge::converters::PresetTarget::halionSonic);
+            expectEquals(static_cast<int>(sonic.remainingArguments.size()), 2);
+            expectEquals(sonic.remainingArguments[0], std::string{"source"});
+            expectEquals(sonic.remainingArguments[1], std::string{"--overwrite"});
+
+            const auto missing =
+                halionbridge::converters::parseCommonConverterArguments(std::vector<std::string>{"source", "--preset-type"});
+            expectEquals(missing.result.exitCode, 1);
+            expect(missing.result.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
+
+            const auto invalid =
+                halionbridge::converters::parseCommonConverterArguments(std::vector<std::string>{"source", "--preset-type", "Program"});
+            expectEquals(invalid.result.exitCode, 1);
+            expect(invalid.result.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
+
+            const auto duplicate = halionbridge::converters::parseCommonConverterArguments(
+                std::vector<std::string>{"source", "--preset-type", "program", "--preset-type", "layer"});
+            expectEquals(duplicate.result.exitCode, 1);
+            expect(duplicate.result.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
+
+            const auto missingTarget =
+                halionbridge::converters::parseCommonConverterArguments(std::vector<std::string>{"source", "--preset-target"});
+            expectEquals(missingTarget.result.exitCode, 1);
+            expect(missingTarget.result.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
+
+            const auto invalidTarget = halionbridge::converters::parseCommonConverterArguments(
+                std::vector<std::string>{"source", "--preset-target", "HALion-Sonic"});
+            expectEquals(invalidTarget.result.exitCode, 1);
+            expect(invalidTarget.result.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
+
+            const auto duplicateTarget = halionbridge::converters::parseCommonConverterArguments(
+                std::vector<std::string>{"source", "--preset-target", "halion", "--preset-target", "halion-sonic"});
+            expectEquals(duplicateTarget.result.exitCode, 1);
+            expect(duplicateTarget.result.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
+
+            const auto sonicLayer = halionbridge::converters::parseCommonConverterArguments(
+                std::vector<std::string>{"source", "--preset-type", "layer", "--preset-target", "halion-sonic"});
+            expectEquals(sonicLayer.result.exitCode, 1);
+            expect(sonicLayer.result.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
+        }
+
         beginTest("Converter Registry - compiled converters are listed");
         {
             halionbridge::converters::ConverterRegistry registry;
@@ -1330,12 +1409,45 @@ class BridgeTests : public juce::UnitTest
             expect(!converters.empty());
             const auto* sfzConverter = registry.find("sfz");
             expect(sfzConverter != nullptr);
+#if defined(HALIONBRIDGE_ENABLE_CONVERTER_DX7) && HALIONBRIDGE_ENABLE_CONVERTER_DX7
+            const auto* dx7Converter = registry.find("dx7");
+            expect(dx7Converter != nullptr);
+            if (dx7Converter != nullptr)
+            {
+                expect(dx7Converter->validateArguments != nullptr);
+                expect(dx7Converter->visibility == halionbridge::converters::ConverterVisibility::listed);
+                expect(dx7Converter->sourcePathKind == halionbridge::converters::ConverterSourcePathKind::fileOrDirectory);
+                expect(dx7Converter->helpText != nullptr && dx7Converter->helpText().find("--continue-on-error") != std::string::npos);
+                expect(dx7Converter->helpText != nullptr &&
+                       dx7Converter->helpText().find("--preset-type <program|layer>") != std::string::npos);
+                expect(dx7Converter->helpText != nullptr &&
+                       dx7Converter->helpText().find("--preset-target <halion|halion-sonic>") != std::string::npos);
+                const auto recoveryArgs = std::vector<std::string>{juce::File::getCurrentWorkingDirectory().getFullPathName().toStdString(),
+                                                                   "--continue-on-error"};
+                const auto recoveryValidation = dx7Converter->validateArguments(recoveryArgs);
+                expectEquals(recoveryValidation.exitCode, 0);
+                expect(recoveryValidation.errorKind == halionbridge::converters::ConverterArgumentErrorKind::none);
+
+                const auto invalidPresetType = dx7Converter->validateArguments(std::vector<std::string>{"--preset-type", "invalid"});
+                expectEquals(invalidPresetType.exitCode, 1);
+                expect(invalidPresetType.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
+
+                const auto duplicatePresetType =
+                    dx7Converter->validateArguments(std::vector<std::string>{"--preset-type", "program", "--preset-type", "layer"});
+                expectEquals(duplicatePresetType.exitCode, 1);
+                expect(duplicatePresetType.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
+            }
+#endif
             expect(registry.find("missing") == nullptr);
             if (sfzConverter != nullptr)
             {
                 expect(sfzConverter->validateArguments != nullptr);
                 expect(sfzConverter->visibility == halionbridge::converters::ConverterVisibility::listed);
                 expect(sfzConverter->sourcePathKind == halionbridge::converters::ConverterSourcePathKind::fileOrDirectory);
+                expect(sfzConverter->helpText != nullptr &&
+                       sfzConverter->helpText().find("--preset-type <program|layer>") != std::string::npos);
+                expect(sfzConverter->helpText != nullptr &&
+                       sfzConverter->helpText().find("--preset-target <halion|halion-sonic>") != std::string::npos);
                 const auto emptyArgs = std::vector<std::string>{};
                 const auto missingRequired = sfzConverter->validateArguments(emptyArgs);
                 expectEquals(missingRequired.exitCode, 1);
@@ -1349,6 +1461,10 @@ class BridgeTests : public juce::UnitTest
                 expectEquals(missingSource.exitCode, 1);
                 expect(missingSource.errorKind == halionbridge::converters::ConverterArgumentErrorKind::validation);
                 expect(!missingSource.diagnostics.empty());
+
+                const auto missingPresetType = sfzConverter->validateArguments(std::vector<std::string>{"--preset-type"});
+                expectEquals(missingPresetType.exitCode, 1);
+                expect(missingPresetType.errorKind == halionbridge::converters::ConverterArgumentErrorKind::syntax);
             }
 
             auto duplicate = halionbridge::converters::ConverterDefinition{
@@ -1397,7 +1513,7 @@ class BridgeTests : public juce::UnitTest
             expect(source.contains("pan = true"));
             expect(source.contains("sample_offset = true"));
             expect(source.contains("sample_end = true"));
-            expect(source.contains("crossfade = false"));
+            expect(source.contains("crossfade = true"));
             expect(source.contains("function hb.ok"));
             expect(source.contains("function hb.fail"));
             expect(source.contains("function hb.warn"));
@@ -1417,13 +1533,18 @@ class BridgeTests : public juce::UnitTest
             expect(source.contains("\"VelocityToLevelCurve\", 1"));
             expect(source.contains("\"SampleOsc.Level\", sample_osc_level_db"));
             expect(source.contains("\"Amp.Pan\", amp_pan"));
+            expect(source.contains("function hb.apply_crossfade_required"));
+            expect(source.contains("\"Amp.CrossfadePitch\", true"));
+            expect(source.contains("\"Amp.CrossfadeVelocity\", true"));
             expect(!source.contains("type(Layer) ~= \"function\""));
             expect(!source.contains("type(Zone) ~= \"function\""));
             expect(source.contains("function sfz_inclusive_end_to_halion_marker"));
             expect(source.contains("return sample_index + 1"));
             expect(source.contains("function hb.set_amp_envelope_required"));
             expect(source.contains("function hb.append_sample_zone"));
+            expect(source.contains("function hb.save_preset"));
             expect(source.contains("function hb.save_layer_preset"));
+            expect(source.contains("local preset_plugin_code = { halion = \"H7\", [\"halion-sonic\"] = \"HS\" }"));
 
             juce::MemoryBlock data;
             expect(helperFile.loadFileAsData(data));
@@ -1550,12 +1671,11 @@ class BridgeTests : public juce::UnitTest
             expect(!result.succeeded);
             expect(containsDiagnosticCode(result.diagnostics, "no-build-entrypoints"));
 
-            auto reservedHelperEntrypoint = request;
-            reservedHelperEntrypoint.scripts.front().moduleName = "halionbridge-sfz.lua";
-            reservedHelperEntrypoint.scripts.front().fileName = "halionbridge-sfz.lua";
-            result = halionbridge::converters::writeBuildDirectory(reservedHelperEntrypoint);
-            expect(!result.succeeded);
-            expect(containsDiagnosticCode(result.diagnostics, "reserved-helper-entrypoint"));
+            auto roleIsAuthoritative = request;
+            roleIsAuthoritative.scripts.front().moduleName = "halionbridge-sfz.lua";
+            roleIsAuthoritative.scripts.front().fileName = "halionbridge-sfz.lua";
+            result = halionbridge::converters::writeBuildDirectory(roleIsAuthoritative);
+            expect(result.succeeded);
 
             tempDir.deleteRecursively();
         }
@@ -1838,6 +1958,72 @@ class BridgeTests : public juce::UnitTest
             expect(lua.contains("velocity_high = 64"));
             expect(lua.contains("velocity_low = 126"));
             expect(lua.contains("velocity_high = 127"));
+
+            sourceDir.deleteRecursively();
+            outputDir.deleteRecursively();
+        }
+
+        beginTest("SFZ Converter - writes verified key and velocity crossfades");
+        {
+            auto sourceDir = cleanTempDirectory("halionbridge_sfz_crossfades");
+            auto outputDir = cleanTempDirectory("halionbridge_sfz_crossfades_out");
+            expect(sourceDir.createDirectory());
+            expect(sourceDir.getChildFile("sample.wav").replaceWithText(""));
+            expect(sourceDir.getChildFile("crossfade.sfz")
+                       .replaceWithText("<region> sample=sample.wav lokey=57 hikey=63 pitch_keycenter=57 "
+                                        "xfin_lokey=57 xfin_hikey=63\n"
+                                        "<region> sample=sample.wav lokey=57 hikey=63 pitch_keycenter=57 "
+                                        "xfout_lokey=57 xfout_hikey=63\n"
+                                        "<region> sample=sample.wav key=57 pitch_keycenter=57 lovel=1 hivel=127 "
+                                        "xfin_lovel=1 xfin_hivel=127\n"
+                                        "<region> sample=sample.wav key=57 pitch_keycenter=57 lovel=1 hivel=127 "
+                                        "xfout_lovel=1 xfout_hivel=127\n"));
+
+            auto options = halionbridge::converters::sfz::ConversionOptions{};
+            options.sourceDirectory = halionbridge::detail::toStdPath(sourceDir);
+            options.outputDirectory = halionbridge::detail::toStdPath(outputDir);
+
+            const auto result = halionbridge::converters::sfz::convertDirectory(options);
+            expect(result.succeeded);
+
+            const auto lua = outputDir.getChildFile("000_crossfade.lua").loadFileAsString();
+            expect(lua.contains("crossfade = {"));
+            expect(lua.contains("key_low_width = 7"));
+            expect(lua.contains("key_high_width = 7"));
+            expect(lua.contains("velocity_low_width = 126"));
+            expect(lua.contains("velocity_high_width = 126"));
+            expect(lua.contains("velocity_low = 1"));
+            expect(lua.contains("velocity_high = 127"));
+
+            const auto helperLua = outputDir.getChildFile("halionbridge-sfz.lua").loadFileAsString();
+            expect(helperLua.contains("crossfade = true"));
+            expect(helperLua.contains("function hb.apply_crossfade_required"));
+            expect(helperLua.contains("\"Amp.CrossfadeKeyLo\", crossfade.key_low_width or 0"));
+            expect(helperLua.contains("\"Amp.CrossfadeKeyHi\", crossfade.key_high_width or 0"));
+            expect(helperLua.contains("\"Amp.CrossfadeVelLo\", crossfade.velocity_low_width or 0"));
+            expect(helperLua.contains("\"Amp.CrossfadeVelHi\", crossfade.velocity_high_width or 0"));
+
+            sourceDir.deleteRecursively();
+            outputDir.deleteRecursively();
+        }
+
+        beginTest("SFZ Converter - reports unsupported crossfade variants");
+        {
+            auto sourceDir = cleanTempDirectory("halionbridge_sfz_unsupported_crossfade");
+            auto outputDir = cleanTempDirectory("halionbridge_sfz_unsupported_crossfade_out");
+            expect(sourceDir.createDirectory());
+            expect(sourceDir.getChildFile("sample.wav").replaceWithText(""));
+            expect(sourceDir.getChildFile("crossfade.sfz")
+                       .replaceWithText("<region> sample=sample.wav lokey=57 hikey=57 pitch_keycenter=57 "
+                                        "xfin_locc1=0 xfin_hicc1=127 xf_velcurve=gain\n"));
+
+            auto options = halionbridge::converters::sfz::ConversionOptions{};
+            options.sourceDirectory = halionbridge::detail::toStdPath(sourceDir);
+            options.outputDirectory = halionbridge::detail::toStdPath(outputDir);
+
+            const auto result = halionbridge::converters::sfz::convertDirectory(options);
+            expect(result.succeeded);
+            expect(containsDiagnosticCode(result.diagnostics, "unsupported-crossfade"));
 
             sourceDir.deleteRecursively();
             outputDir.deleteRecursively();
@@ -2214,6 +2400,138 @@ class BridgeTests : public juce::UnitTest
             outputDir.deleteRecursively();
         }
 
+        beginTest("SFZ Converter - writes static filter envelopes");
+        {
+            auto sourceDir = cleanTempDirectory("halionbridge_sfz_filter_envelope");
+            auto outputDir = cleanTempDirectory("halionbridge_sfz_filter_envelope_out");
+            expect(sourceDir.createDirectory());
+            expect(sourceDir.getChildFile("sample.wav").replaceWithText(""));
+            expect(sourceDir.getChildFile("filter_env.sfz")
+                       .replaceWithText("<region> sample=sample.wav lokey=57 hikey=57 pitch_keycenter=57 "
+                                        "fil_type=lpf_2p cutoff=500 resonance=6 fileg_depth=1200 "
+                                        "fileg_attack=1.0 fileg_sustain=100\n"
+                                        "<region> sample=sample.wav lokey=58 hikey=58 pitch_keycenter=58 "
+                                        "fil_type=lpf_2p cutoff=500 resonance=6 fileg_depth=2400 "
+                                        "fileg_attack=0 fileg_decay=1.0 fileg_sustain=0\n"
+                                        "<region> sample=sample.wav lokey=59 hikey=59 pitch_keycenter=59 "
+                                        "fil_type=lpf_2p cutoff=500 resonance=6 fileg_depth=4800 "
+                                        "fileg_attack=0 fileg_decay=1.0 fileg_sustain=0\n"));
+
+            auto options = halionbridge::converters::sfz::ConversionOptions{};
+            options.sourceDirectory = halionbridge::detail::toStdPath(sourceDir);
+            options.outputDirectory = halionbridge::detail::toStdPath(outputDir);
+
+            const auto result = halionbridge::converters::sfz::convertDirectory(options);
+            expect(result.succeeded);
+
+            const auto lua = outputDir.getChildFile("000_filter_env.lua").loadFileAsString();
+            expect(lua.contains("filter_envelope = {"));
+            expect(lua.contains("amount = 12.5"));
+            expect(lua.contains("amount = 50"));
+            expect(lua.contains("amount = 100"));
+            expect(lua.contains("{ level = 0.720000029, duration = 1, curve = 0 }"));
+            expect(lua.contains("{ level = 0.400000006, duration = 0, curve = 0 }"));
+            expect(lua.contains("{ level = 0, duration = 0.300000012, curve = -0.400000006 }"));
+            expect(lua.contains("{ level = 0, duration = 0.300000012, curve = -0.600000024 }"));
+
+            const auto helperLua = outputDir.getChildFile("halionbridge-sfz.lua").loadFileAsString();
+            expect(helperLua.contains("filter_envelope = true"));
+            expect(helperLua.contains("Filter.EnvAmount"));
+            expect(helperLua.contains("Filter Env"));
+
+            sourceDir.deleteRecursively();
+            outputDir.deleteRecursively();
+        }
+
+        beginTest("SFZ Converter - writes static pitch LFOs");
+        {
+            auto sourceDir = cleanTempDirectory("halionbridge_sfz_pitch_lfo");
+            auto outputDir = cleanTempDirectory("halionbridge_sfz_pitch_lfo_out");
+            expect(sourceDir.createDirectory());
+            expect(sourceDir.getChildFile("sample.wav").replaceWithText(""));
+            expect(sourceDir.getChildFile("pitch_lfo.sfz")
+                       .replaceWithText("<region> sample=sample.wav lokey=57 hikey=57 pitch_keycenter=57 "
+                                        "lfo01_pitch=120 lfo01_freq=2 lfo01_phase=0.25 lfo01_delay=1 lfo01_fade=1 lfo01_wave=0\n"
+                                        "<region> sample=sample.wav lokey=58 hikey=58 pitch_keycenter=58 "
+                                        "pitchlfo_depth=240 pitchlfo_freq=4 pitchlfo_delay=0.5 pitchlfo_fade=0.25\n"
+                                        "<region> sample=sample.wav lokey=59 hikey=59 pitch_keycenter=59 "
+                                        "lfo01_pitch=120 lfo01_freq=2 lfo01_wave=3\n"));
+
+            auto options = halionbridge::converters::sfz::ConversionOptions{};
+            options.sourceDirectory = halionbridge::detail::toStdPath(sourceDir);
+            options.outputDirectory = halionbridge::detail::toStdPath(outputDir);
+
+            const auto result = halionbridge::converters::sfz::convertDirectory(options);
+            expect(result.succeeded);
+
+            const auto lua = outputDir.getChildFile("000_pitch_lfo.lua").loadFileAsString();
+            expect(lua.contains("pitch_lfo = {"));
+            expect(lua.contains("depth = 6"));
+            expect(lua.contains("rate_hz = 2"));
+            expect(lua.contains("phase_degrees = 90"));
+            expect(lua.contains("delay_ms = 1000"));
+            expect(lua.contains("fade_ms = 1000"));
+            expect(lua.contains("waveform = 1"));
+            expect(lua.contains("shape = 25"));
+            expect(lua.contains("depth = 12"));
+            expect(lua.contains("rate_hz = 4"));
+            expect(lua.contains("delay_ms = 500"));
+            expect(lua.contains("fade_ms = 250"));
+            expect(lua.contains("waveform = 0"));
+            expect(lua.contains("depth = 3.599"));
+            expect(lua.contains("waveform = 3"));
+            expect(lua.contains("shape = 50"));
+            expect(lua.contains("pitch_offset_cents = 60"));
+
+            const auto helperLua = outputDir.getChildFile("halionbridge-sfz.lua").loadFileAsString();
+            expect(helperLua.contains("pitch_lfo = true"));
+            expect(helperLua.contains("\"LFO 1.WaveForm\", lfo.waveform or 0"));
+            expect(helperLua.contains("\"LFO 1.Shape\", lfo.shape or 0"));
+            expect(helperLua.contains("\"Pitch.Coarse\", coarse"));
+            expect(helperLua.contains("\"Pitch.Fine\", fine"));
+            expect(helperLua.contains("\"LFO 1.Trigger\", 1"));
+            expect(helperLua.contains("row:setSource1(ModulationSource.lfo1)"));
+            expect(helperLua.contains("\"Destination.Destination\", ModulationDestination.pitch"));
+            expect(helperLua.contains("\"Destination.Depth\", lfo.depth or 0"));
+
+            sourceDir.deleteRecursively();
+            outputDir.deleteRecursively();
+        }
+
+        beginTest("SFZ Converter - preserves strict decimal pitch LFO parsing");
+        {
+            auto sourceDir = cleanTempDirectory("halionbridge_sfz_lfo_numbers");
+            auto outputDir = cleanTempDirectory("halionbridge_sfz_lfo_numbers_out");
+            expect(sourceDir.createDirectory());
+            expect(sourceDir.getChildFile("sample.wav").replaceWithText(""));
+
+            auto options = halionbridge::converters::sfz::ConversionOptions{};
+            options.sourceDirectory = halionbridge::detail::toStdPath(sourceDir);
+            options.outputDirectory = halionbridge::detail::toStdPath(outputDir);
+            options.overwrite = true;
+
+            const auto cases = std::vector<std::pair<juce::String, juce::String>>{
+                {"2.5", "2.5"},  {"2.5e0", "2.5"}, {"25E-1", "2.5"}, {".5", "0.5"}, {"2.", "2"},  {"0", "0"},     {"-2", "0"},
+                {"99", "20"},    {"+2.5", "0"},    {"2.5junk", "0"}, {"2.5e", "0"}, {"2,5", "0"}, {"0x1p1", "0"}, {"0X1p1", "0"},
+                {"-0x1p1", "0"}, {"1e999", "0"},   {"1e-999", "0"},  {"nan", "0"},  {"inf", "0"}, {"-inf", "0"}};
+            for (const auto& [input, expected] : cases)
+            {
+                expect(sourceDir.getChildFile("numbers.sfz")
+                           .replaceWithText("<region> sample=sample.wav lfo01_pitch=-2.4e2 lfo01_freq=" + input + "\n"));
+                const auto result = halionbridge::converters::sfz::convertDirectory(options);
+                expect(result.succeeded, input);
+                const auto lua = outputDir.getChildFile("000_numbers.lua").loadFileAsString();
+                expect(lua.contains("pitch_lfo = {"), input);
+                expect(lua.contains("depth = -12,"), input);
+                expect(lua.contains("rate_hz = " + expected + ","), input);
+                if (input.containsIgnoreCase("0x"))
+                    expect(!containsDiagnosticCode(result.diagnostics, "pitch-lfo-frequency-clamped"), input);
+            }
+
+            sourceDir.deleteRecursively();
+            outputDir.deleteRecursively();
+        }
+
         beginTest("SFZ Converter - writes explicit static amp envelopes");
         {
             auto sourceDir = cleanTempDirectory("halionbridge_sfz_amp_envelope");
@@ -2379,6 +2697,55 @@ class BridgeTests : public juce::UnitTest
             outputDir.deleteRecursively();
         }
 
+        beginTest("SFZ Converter - reports unsupported advanced pitch LFO features");
+        {
+            auto sourceDir = cleanTempDirectory("halionbridge_sfz_unsupported_pitch_lfo");
+            auto outputDir = cleanTempDirectory("halionbridge_sfz_unsupported_pitch_lfo_out");
+            expect(sourceDir.createDirectory());
+            expect(sourceDir.getChildFile("sample.wav").replaceWithText(""));
+            expect(sourceDir.getChildFile("unsupported.sfz")
+                       .replaceWithText("<group> lfo01_pitch=120 lfo01_freq=2 lfo01_pitch_oncc1=50 lfo01_wave=5 "
+                                        "lfo02_pitch=240 lfo02_freq=4 pitchlfo_depth_oncc1=60\n"
+                                        "<region> sample=sample.wav lokey=60 hikey=60 pitch_keycenter=60\n"));
+
+            auto options = halionbridge::converters::sfz::ConversionOptions{};
+            options.sourceDirectory = halionbridge::detail::toStdPath(sourceDir);
+            options.outputDirectory = halionbridge::detail::toStdPath(outputDir);
+
+            const auto result = halionbridge::converters::sfz::convertDirectory(options);
+            expect(result.succeeded);
+            expect(containsDiagnosticCode(result.diagnostics, "unsupported-pitch-lfo"));
+
+            const auto lua = outputDir.getChildFile("000_unsupported.lua").loadFileAsString();
+            expect(!lua.contains("pitch_lfo = {"));
+
+            sourceDir.deleteRecursively();
+            outputDir.deleteRecursively();
+        }
+
+        beginTest("SFZ Converter - reports unsupported advanced filter envelope features");
+        {
+            auto sourceDir = cleanTempDirectory("halionbridge_sfz_unsupported_filter_envelope");
+            auto outputDir = cleanTempDirectory("halionbridge_sfz_unsupported_filter_envelope_out");
+            expect(sourceDir.createDirectory());
+            expect(sourceDir.getChildFile("sample.wav").replaceWithText(""));
+            expect(sourceDir.getChildFile("unsupported.sfz")
+                       .replaceWithText("<group> fil_type=lpf_2p cutoff=500 resonance=6 fileg_depth=1200 "
+                                        "fileg_decay_shape=-4 fileg_depth_oncc1=50 eg01_filter=100\n"
+                                        "<region> sample=sample.wav lokey=60 hikey=60 pitch_keycenter=60\n"));
+
+            auto options = halionbridge::converters::sfz::ConversionOptions{};
+            options.sourceDirectory = halionbridge::detail::toStdPath(sourceDir);
+            options.outputDirectory = halionbridge::detail::toStdPath(outputDir);
+
+            const auto result = halionbridge::converters::sfz::convertDirectory(options);
+            expect(result.succeeded);
+            expect(containsDiagnosticCode(result.diagnostics, "unsupported-filter-envelope"));
+
+            sourceDir.deleteRecursively();
+            outputDir.deleteRecursively();
+        }
+
         beginTest("SFZ Converter - converts synth single cycle fixture deterministically");
         {
             const auto fixtureDirectory =
@@ -2387,6 +2754,9 @@ class BridgeTests : public juce::UnitTest
 
             auto firstOutput = cleanTempDirectory("halionbridge_sfz_fixture_one");
             auto secondOutput = cleanTempDirectory("halionbridge_sfz_fixture_two");
+            auto layerOutput = cleanTempDirectory("halionbridge_sfz_fixture_layer");
+            auto sonicOutput = cleanTempDirectory("halionbridge_sfz_fixture_sonic");
+            auto invalidSonicLayerOutput = cleanTempDirectory("halionbridge_sfz_fixture_invalid_sonic_layer");
 
             auto options = halionbridge::converters::sfz::ConversionOptions{};
             options.sourceDirectory = halionbridge::detail::toStdPath(fixtureDirectory);
@@ -2444,7 +2814,9 @@ class BridgeTests : public juce::UnitTest
             expect(firstLua.contains("cutoff = 4978"));
             expect(firstLua.contains("hb.create_layer(ctx, layerName)"));
             expect(firstLua.contains("hb.append_sample_zone(ctx, layer, region)"));
-            expect(firstLua.contains("hb.save_layer_preset(ctx, layer, outputFile)"));
+            expect(firstLua.contains("local presetType = \"program\""));
+            expect(firstLua.contains("local presetTarget = \"halion\""));
+            expect(firstLua.contains("hb.save_preset(ctx, layer, outputFile, presetType, presetTarget)"));
             expect(firstLua.contains("local progressInterval = 5"));
             expect(firstLua.contains("if i == 1 then"));
             expect(!firstLua.contains("((i - 1) % progressInterval)"));
@@ -2464,8 +2836,38 @@ class BridgeTests : public juce::UnitTest
             expect(velocityLua.contains("velocity_high = 63"));
             expect(velocityLua.contains("velocity_high = 127"));
 
+            options.outputDirectory = halionbridge::detail::toStdPath(layerOutput);
+            options.presetOutputType = halionbridge::converters::PresetOutputType::layer;
+            const auto layerResult = halionbridge::converters::sfz::convertDirectory(options);
+            expect(layerResult.succeeded);
+            const auto layerLua = layerOutput.getChildFile("000_000_synth_single_cycle_six_regions.lua").loadFileAsString();
+            expect(layerLua.contains("local presetType = \"layer\""));
+            expect(layerLua.contains("local presetTarget = \"halion\""));
+            expect(layerLua.contains("hb.save_preset(ctx, layer, outputFile, presetType, presetTarget)"));
+
+            options.outputDirectory = halionbridge::detail::toStdPath(sonicOutput);
+            options.presetOutputType = halionbridge::converters::PresetOutputType::program;
+            options.presetTarget = halionbridge::converters::PresetTarget::halionSonic;
+            const auto sonicResult = halionbridge::converters::sfz::convertDirectory(options);
+            expect(sonicResult.succeeded);
+            const auto sonicLua = sonicOutput.getChildFile("000_000_synth_single_cycle_six_regions.lua").loadFileAsString();
+            expect(sonicLua.contains("local presetType = \"program\""));
+            expect(sonicLua.contains("local presetTarget = \"halion-sonic\""));
+            expect(sonicLua.contains("hb.save_preset(ctx, layer, outputFile, presetType, presetTarget)"));
+
+            options.outputDirectory = halionbridge::detail::toStdPath(invalidSonicLayerOutput);
+            options.presetOutputType = halionbridge::converters::PresetOutputType::layer;
+            const auto invalidSonicLayerResult = halionbridge::converters::sfz::convertDirectory(options);
+            expect(!invalidSonicLayerResult.succeeded);
+            expect(!invalidSonicLayerOutput.getChildFile("halionbridge_build.lua").existsAsFile());
+            expect(std::ranges::any_of(invalidSonicLayerResult.diagnostics,
+                                       [](const auto& diagnostic) { return diagnostic.code == "preset-target-type"; }));
+
             firstOutput.deleteRecursively();
             secondOutput.deleteRecursively();
+            layerOutput.deleteRecursively();
+            sonicOutput.deleteRecursively();
+            invalidSonicLayerOutput.deleteRecursively();
         }
 #endif
 
@@ -2649,6 +3051,8 @@ class BridgeTests : public juce::UnitTest
             expect(builderLua.contains("ctx.output_dir"));
             expect(builderLua.contains("HALIONBRIDGE_OUTPUT_ROOT"));
             expect(builderLua.contains("outputPresetPath(path)"));
+            expect(builderLua.contains("function context.save_preset(path, object, plugin, attributes)"));
+            expect(builderLua.contains("savePreset(outputPresetPath(path), object, plugin or \"H7\", attributes)"));
             expect(builderLua.contains("setScriptExecTimeOut"));
             expect(builderLua.contains("Completed %d/%d files"));
             expect(builderLua.contains("Processing %d/%d: %s"));

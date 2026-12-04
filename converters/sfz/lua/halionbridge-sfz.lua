@@ -6,6 +6,7 @@
 -- generated entrypoint source compact and inspectable.
 
 local hb = {}
+local preset_plugin_code = { halion = "H7", ["halion-sonic"] = "HS" }
 
 hb.version = 1
 
@@ -26,14 +27,15 @@ hb.capabilities = {
     tune = true,
     pitch_keytrack = true,
     pitch_envelope = true,
+    pitch_lfo = true,
     sample_offset = true,
     sample_end = true,
+    crossfade = true,
 
     pitch_bend = false,
-    crossfade = false,
     random_selection = false,
     sequence_selection = false,
-    filter_envelope = false,
+    filter_envelope = true,
 }
 
 local sampleZoneType = 1
@@ -236,9 +238,9 @@ function hb.create_layer(ctx, name)
 
     -- SFZ's default amp velocity response uses a squared curve. In HALion this
     -- is controlled by the Main-section velocity curve on program/layer
-    -- elements, not by the amp-envelope point curve. Probe 030 verified curve
-    -- index 1 as HALion's Squared mode. Disable inheritance so generated SFZ
-    -- layers do not depend on the parent program's current UI setting.
+    -- elements, not by the amp-envelope point curve. Curve index 1 selects
+    -- HALion's Squared mode. Disable inheritance so generated SFZ layers do
+    -- not depend on the parent program's current UI setting.
     hb.set_parameter_if_available(ctx, layer, "InheritVelocitySettings", false)
     hb.set_parameter_if_available(ctx, layer, "VelocityToLevelCurve", 1)
 
@@ -308,6 +310,94 @@ function hb.set_envelope_required(zone, parameter_prefix, envelope)
     end)
 end
 
+function hb.apply_pitch_lfo_required(zone, lfo)
+    if type(lfo) ~= "table" then
+        return false, "Failed to set required pitch LFO: pitch_lfo table is missing"
+    end
+
+    local pitch_offset_cents = lfo.pitch_offset_cents or 0
+    if pitch_offset_cents ~= 0 then
+        local coarse = math.modf(pitch_offset_cents / 100)
+        local fine = pitch_offset_cents - coarse * 100
+
+        local ok, err = hb.set_parameter_required(zone, "Pitch.Coarse", coarse)
+        if not ok then return false, err end
+
+        ok, err = hb.set_parameter_required(zone, "Pitch.Fine", fine)
+        if not ok then return false, err end
+    end
+
+    local ok, err = hb.set_parameter_required(zone, "LFO 1.WaveForm", lfo.waveform or 0)
+    if not ok then return false, err end
+
+    ok, err = hb.set_parameter_required(zone, "LFO 1.Shape", lfo.shape or 0)
+    if not ok then return false, err end
+
+    ok, err = hb.set_parameter_required(zone, "LFO 1.Sync", 0)
+    if not ok then return false, err end
+
+    ok, err = hb.set_parameter_required(zone, "LFO 1.Rate", lfo.rate_hz or 0)
+    if not ok then return false, err end
+
+    ok, err = hb.set_parameter_required(zone, "LFO 1.Delay", lfo.delay_ms or 0)
+    if not ok then return false, err end
+
+    ok, err = hb.set_parameter_required(zone, "LFO 1.FadeIn", lfo.fade_ms or 0)
+    if not ok then return false, err end
+
+    ok, err = hb.set_parameter_required(zone, "LFO 1.RandomPhase", false)
+    if not ok then return false, err end
+
+    ok, err = hb.set_parameter_required(zone, "LFO 1.InitPhase", lfo.phase_degrees or 0)
+    if not ok then return false, err end
+
+    ok, err = hb.set_parameter_required(zone, "LFO 1.Trigger", 1)
+    if not ok then return false, err end
+
+    return call_with_error("Failed to assign required pitch LFO modulation row", function()
+        local row = zone:getModulationMatrixRow(1)
+        if row == nil then
+            error("getModulationMatrixRow(1) returned nil")
+        end
+
+        row:setSource1(ModulationSource.lfo1)
+        row:setParameter("Source1.Polarity", 1)
+        row:setParameter("Destination.Destination", ModulationDestination.pitch)
+        row:setParameter("Destination.Depth", lfo.depth or 0)
+        row:setParameter("Destination.Bypass", false)
+    end)
+end
+
+function hb.apply_crossfade_required(zone, crossfade)
+    if type(crossfade) ~= "table" then
+        return false, "Failed to set required crossfade: crossfade table is missing"
+    end
+
+    if crossfade.key_low_width ~= nil or crossfade.key_high_width ~= nil then
+        local ok, err = hb.set_parameter_required(zone, "Amp.CrossfadePitch", true)
+        if not ok then return false, err end
+
+        ok, err = hb.set_parameter_required(zone, "Amp.CrossfadeKeyLo", crossfade.key_low_width or 0)
+        if not ok then return false, err end
+
+        ok, err = hb.set_parameter_required(zone, "Amp.CrossfadeKeyHi", crossfade.key_high_width or 0)
+        if not ok then return false, err end
+    end
+
+    if crossfade.velocity_low_width ~= nil or crossfade.velocity_high_width ~= nil then
+        local ok, err = hb.set_parameter_required(zone, "Amp.CrossfadeVelocity", true)
+        if not ok then return false, err end
+
+        ok, err = hb.set_parameter_required(zone, "Amp.CrossfadeVelLo", crossfade.velocity_low_width or 0)
+        if not ok then return false, err end
+
+        ok, err = hb.set_parameter_required(zone, "Amp.CrossfadeVelHi", crossfade.velocity_high_width or 0)
+        if not ok then return false, err end
+    end
+
+    return true
+end
+
 function hb.sample_path(region)
     local playback = region and region.sample_playback or nil
     if type(playback) == "table" and playback.sample then
@@ -357,10 +447,10 @@ function hb.apply_optional_sample_fields(ctx, zone, region)
     local sample_end = type(playback) == "table" and (playback.finish or playback["end"]) or region and region.sample_end
     local sample_natural_end = type(playback) == "table" and playback.natural_end or region and region.sample_natural_end
     if sample_end then
-        -- SFZ end is inclusive, but HALion's SampleEnd is a marker position.
-        -- Probe 037 verified that SFZ end=N must be written as N+1. Write the
-        -- end marker before SampleStart because HALion can clamp a later start
-        -- marker against its current end marker.
+        -- SFZ end is inclusive, while HALion's SampleEnd is a marker position,
+        -- so SFZ end=N must be written as N+1. Write the end marker before
+        -- SampleStart because HALion can clamp a later start marker against
+        -- its current end marker.
         hb.set_parameter_if_available(ctx, zone, "SampleOsc.SampleEnd", sfz_inclusive_end_to_halion_marker(sample_end))
     elseif sample_natural_end then
         -- HALion can leave SampleEnd at zero for newly loaded sample zones. If
@@ -381,10 +471,9 @@ function hb.apply_optional_sample_fields(ctx, zone, region)
         local loop_mode = type(loop) == "table" and loop.mode or region and region.loop_mode
         -- SFZ loop_end is the last sample played in the loop. HALion's loop end
         -- field is a marker position, so a 200-sample cycle with SFZ
-        -- loop_end=199 must be written as loop end marker 200. Probe 041 showed
-        -- that SampleEnd must not be truncated to the loop end for looped
-        -- samples with post-loop tails; only explicit SFZ end=... writes the
-        -- sample end marker above.
+        -- loop_end=199 must be written as loop end marker 200. SampleEnd must
+        -- not be truncated to the loop end for looped samples with post-loop
+        -- tails; only explicit SFZ end=... writes the sample end marker above.
         hb.set_parameter_if_available(ctx, zone, "SampleOsc.PlaybackMode", 0)
         hb.set_parameter_if_available(ctx, zone, "SampleOsc.LoopSelect", 0)
         hb.set_parameter_if_available(ctx, zone, "SampleOsc.SustainLoopModeA", halion_sustain_loop_mode(loop_mode))
@@ -453,6 +542,21 @@ function hb.apply_optional_sample_fields(ctx, zone, region)
         if not ok then return false, err end
     end
 
+    local pitch_lfo = region and region.pitch_lfo or nil
+    if type(pitch_lfo) == "table" then
+        local ok, err = hb.apply_pitch_lfo_required(zone, pitch_lfo)
+        if not ok then return false, err end
+    end
+
+    local filter_envelope = region and region.filter_envelope or nil
+    if type(filter_envelope) == "table" then
+        local ok, err = hb.set_parameter_required(zone, "Filter.EnvAmount", filter_envelope.amount)
+        if not ok then return false, err end
+
+        ok, err = hb.set_envelope_required(zone, "Filter Env", filter_envelope)
+        if not ok then return false, err end
+    end
+
     return true
 end
 
@@ -491,16 +595,35 @@ function hb.append_sample_zone(ctx, layer, region)
     ok, err = hb.apply_required_mapping_fields(zone, region)
     if not ok then return nil, err end
 
+    local crossfade = region and region.crossfade or nil
+    if type(crossfade) == "table" then
+        ok, err = hb.apply_crossfade_required(zone, crossfade)
+        if not ok then return nil, err end
+    end
+
     return zone
 end
 
-function hb.save_layer_preset(ctx, layer, output_file)
+function hb.save_preset(ctx, object, output_file, preset_type, preset_target)
     if not ctx or type(ctx.save_preset) ~= "function" then
         return false, "Build context cannot save presets"
     end
+    if preset_type ~= nil and preset_type ~= "program" and preset_type ~= "layer" then
+        return false, "Preset type must be program or layer"
+    end
+
+    preset_target = preset_target or "halion"
+    local plugin_code = preset_plugin_code[preset_target]
+    if plugin_code == nil then
+        return false, "Preset target must be halion or halion-sonic"
+    end
+    if preset_target == "halion-sonic" and preset_type ~= "program" then
+        return false, "HALion Sonic output requires a program preset"
+    end
 
     local output_path = hb.path_join(ctx, ctx.output_dir or ctx.script_dir, output_file)
-    local saved = ctx.save_preset(output_path, layer, "H7")
+    local attributes = preset_type == "program" and "program" or nil
+    local saved = ctx.save_preset(output_path, object, plugin_code, attributes)
     if not saved then
         return false, "Failed to save " .. output_path
     end
@@ -508,8 +631,10 @@ function hb.save_layer_preset(ctx, layer, output_file)
     return true, output_path
 end
 
-function hb.apply_crossfade(ctx)
-    return hb.unsupported(ctx, "crossfade", "crossfade behavior has not been verified for HALion output")
+-- Compatibility entry point for existing generated scripts. HALion saves a
+-- layer preset when the fourth savePreset argument is omitted.
+function hb.save_layer_preset(ctx, layer, output_file)
+    return hb.save_preset(ctx, layer, output_file, "layer")
 end
 
 function hb.apply_selection(ctx)
@@ -517,7 +642,7 @@ function hb.apply_selection(ctx)
 end
 
 function hb.apply_filter_envelope(ctx)
-    return hb.unsupported(ctx, "filter_envelope", "filter envelope behavior has not been verified")
+    return hb.unsupported(ctx, "filter_envelope", "dynamic filter envelope behavior beyond the verified static fileg subset has not been implemented")
 end
 
 function hb.apply_pitch_features(ctx)

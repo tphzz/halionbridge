@@ -24,6 +24,9 @@ constexpr auto kRunResultValues = std::array{
     RunResult::stopped,
     RunResult::timedOut,
     RunResult::cleanupFailed,
+    RunResult::inspectionFailed,
+    RunResult::macroPageInjectionFailed,
+    RunResult::renderFailed,
 };
 
 } // namespace

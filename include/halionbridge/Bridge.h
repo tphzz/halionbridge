@@ -18,7 +18,8 @@ namespace halionbridge
 namespace detail
 {
 struct AppOptionsAccess;
-}
+struct VstPresetRenderOptionsAccess;
+} // namespace detail
 
 struct AppOptions
 {
@@ -56,6 +57,66 @@ struct VstPresetRemapOptions
     bool showGui = false;
     bool noKill = false;
     bool forceScan = false;
+};
+
+struct VstPresetInspectionOptions
+{
+    std::filesystem::path inputPath;
+    std::filesystem::path outputJson;
+    std::optional<std::filesystem::path> pluginPathOverride;
+    std::optional<std::filesystem::path> executableFile;
+    int timeoutSeconds = 3600;
+    bool recursive = false;
+    bool overwrite = false;
+    bool showGui = false;
+    bool noKill = false;
+    bool forceScan = false;
+};
+
+struct VstPresetMacroPageInjectionOptions
+{
+    std::filesystem::path inputDirectory;
+    std::filesystem::path outputDirectory;
+    std::filesystem::path donorPreset;
+    std::optional<std::filesystem::path> pluginPathOverride;
+    std::optional<std::filesystem::path> executableFile;
+    int timeoutSeconds = 3600;
+    int chunkSize = 1000;
+    bool recursive = false;
+    bool resume = false;
+    bool failFast = false;
+    bool showGui = false;
+    bool forceScan = false;
+};
+
+struct VstPresetRenderOptions
+{
+    std::filesystem::path inputPath;
+    std::vector<std::filesystem::path> midiInputs;
+    std::optional<std::filesystem::path> reportJsonl;
+    std::optional<std::filesystem::path> pluginPathOverride;
+    std::optional<std::filesystem::path> executableFile;
+    int sampleRate = 48000;
+    int bitDepth = 24;
+    double tailSeconds = 0.0;
+    int presetSettleMilliseconds = 500;
+    int timeoutSeconds = 3600;
+    int chunkSize = 32;
+    int jobs = 1;
+    bool recursive = false;
+    bool resume = false;
+    bool overwrite = false;
+    bool failFast = false;
+    bool skipDiskSpaceCheck = false;
+    bool showGui = false;
+    bool forceScan = false;
+
+  private:
+    friend struct detail::VstPresetRenderOptionsAccess;
+
+    bool workerMode = false;
+    std::optional<std::filesystem::path> workerManifest;
+    std::optional<std::filesystem::path> workerReceipt;
 };
 
 namespace detail
@@ -99,6 +160,31 @@ struct AppOptionsAccess
     }
 };
 
+struct VstPresetRenderOptionsAccess
+{
+    static void setWorkerFiles(VstPresetRenderOptions& options, std::filesystem::path manifest, std::filesystem::path receipt)
+    {
+        options.workerMode = true;
+        options.workerManifest = std::move(manifest);
+        options.workerReceipt = std::move(receipt);
+    }
+
+    static bool isWorkerMode(const VstPresetRenderOptions& options) noexcept
+    {
+        return options.workerMode;
+    }
+
+    static const std::optional<std::filesystem::path>& workerManifest(const VstPresetRenderOptions& options) noexcept
+    {
+        return options.workerManifest;
+    }
+
+    static const std::optional<std::filesystem::path>& workerReceipt(const VstPresetRenderOptions& options) noexcept
+    {
+        return options.workerReceipt;
+    }
+};
+
 } // namespace detail
 
 struct BuildStatusMarkerFiles
@@ -130,7 +216,10 @@ enum class RunResult
     buildFailed,
     stopped,
     timedOut,
-    cleanupFailed
+    cleanupFailed,
+    inspectionFailed,
+    macroPageInjectionFailed,
+    renderFailed
 };
 
 HALIONBRIDGE_EXPORT void requestStop() noexcept;
@@ -157,6 +246,10 @@ class HALIONBRIDGE_EXPORT Bridge
     // Returns std::nullopt and logs errors if parsing fails or files don't exist.
     static std::optional<AppOptions> parseArguments(const std::vector<std::string>& args);
     static std::optional<VstPresetRemapOptions> parseVstPresetRemapArguments(const std::vector<std::string>& args);
+    static std::optional<VstPresetInspectionOptions> parseVstPresetInspectionArguments(const std::vector<std::string>& args);
+    static std::optional<VstPresetMacroPageInjectionOptions> parseVstPresetMacroPageInjectionArguments(
+        const std::vector<std::string>& args);
+    static std::optional<VstPresetRenderOptions> parseVstPresetRenderArguments(const std::vector<std::string>& args);
 
     // Resolves the path to the HALion 7 VST3 plugin.
     // Falls back to standard OS locations if pluginPathOverride is empty.
@@ -180,6 +273,9 @@ class HALIONBRIDGE_EXPORT Bridge
     bool run(const AppOptions& options);
     RunResult runDetailed(const AppOptions& options);
     RunResult remapVstPresetsDetailed(const VstPresetRemapOptions& options);
+    RunResult inspectVstPresetsDetailed(const VstPresetInspectionOptions& options);
+    RunResult injectMacroPageDetailed(const VstPresetMacroPageInjectionOptions& options);
+    RunResult renderVstPresetsDetailed(const VstPresetRenderOptions& options);
 
   private:
     struct Impl;
