@@ -21,7 +21,7 @@ For statically parseable build files, halionbridge runs the list in host-control
 
 ## Runtime Root
 
-When halionbridge runs, it applies the embedded bootstrap vstpreset and writes temporary `halionbridge_runtime.lua` and `halionbridge_builder.lua` modules into HALion's user script library. This is why this must be configured in HALion in the library search paths in Options / Scripting Section. The vstpreset's inline bootstrap loads `halionbridge_runtime` with `require("halionbridge_runtime")`. The generated runtime module sets the Lua global `HALIONBRIDGE_RUNTIME_ROOT` and, when requested, `HALIONBRIDGE_OUTPUT_ROOT`, prepends the build directory to `package.path`, clears any cached `halionbridge_builder` module, and then loads the embedded builder module as `halionbridge_builder`. It clears its own `package.loaded` entry after the builder returns so repeated host invocations can load a fresh runtime module.
+When halionbridge runs, it applies the embedded bootstrap vstpreset and writes temporary `halionbridge_runtime.lua` and `halionbridge_builder.lua` modules into HALion's user script library. This is why this must be configured in HALion in the library search paths in Options / Scripting Section. The vstpreset's inline bootstrap loads `halionbridge_runtime` with `require("halionbridge_runtime")`. The generated runtime module sets the Lua global `HALIONBRIDGE_RUNTIME_ROOT`, `HALIONBRIDGE_PROGRESS_LOG`, and, when requested, `HALIONBRIDGE_OUTPUT_ROOT`, prepends the build directory to `package.path`, clears any cached `halionbridge_builder` module, and then loads the embedded builder module as `halionbridge_builder`. It clears its own `package.loaded` entry after the builder returns so repeated host invocations can load a fresh runtime module.
 
 The builder treats the required positional build directory as the runtime root for:
 
@@ -32,7 +32,7 @@ The builder treats the required positional build directory as the runtime root f
 - `ctx.output_dir`
 - generated vstpresets, either in the build directory or in `--output-directory`
 - `halionbridge_status_ok.vstpreset` and `halionbridge_status_failed.vstpreset`
-- temporary `hbp_*.vstpreset` files used to forward progress back to the halionbridge console; messages are hex-encoded in the marker filename so punctuation and paths round-trip, messages longer than the marker filename budget are shortened with `...` before encoding, the budget is at most 88 bytes and shrinks for long build-directory paths, consumed progress markers are deleted by the host immediately after logging, and final cleanup retries progress-marker deletion after HALion resources are released
+- a temporary per-run UTF-8 progress log file (`HALIONBRIDGE_PROGRESS_LOG`) created inside HALion's user script directory (`Documents/Steinberg/HALion/Library/scripts`), flushed per line by the runner and tailed live by the host without length truncation, then deleted automatically after HALion unloads. If `HALIONBRIDGE_PROGRESS_LOG` is unset or Lua file I/O is unavailable, the runner falls back automatically to temporary hex-encoded `hbp_*.vstpreset` progress marker files in the build directory (capped at 88 bytes or less on long paths and cleaned up automatically by the host)
 
 The generic bootstrap vstpreset must contain inline Lua that calls `require("halionbridge_runtime")`. `halion-lua/builder_bootstrap.lua` is the reference source for the inline script embedded in `halion-lua/builder_bootstrap.vstpreset`; it is not a runtime module to load from the build directory.
 
@@ -110,8 +110,8 @@ ctx.progress(done, total, message)
 - `ctx.module_name`: normalized module name without `.lua`.
 - `ctx.path_join(root, rel)`: joins paths using forward slashes.
 - `ctx.save_preset(path, object, plugin, attributes)`: wraps HALion `savePreset`; defaults `plugin` to `"H7"` and forwards the optional fourth argument. Use `"H7"` for HALion and `"HS"` for HALion Sonic. Pass `"program"` as `attributes` to save a program preset, or pass HALion's supported MediaBay attribute table when custom metadata is required. Omit `attributes` to preserve HALion's layer-preset default. When `--output-directory` is set, paths inside `ctx.script_dir` and relative paths are redirected to `ctx.output_dir` before calling HALion.
-- `ctx.log(message)`: prints a build script log line and writes a host-readable progress marker. halionbridge treats build script log and progress lines as `info` output, so they remain visible at the default `HALIONBRIDGE_LOGLEVEL=info`. Very long messages are shortened in the marker filename; keep essential context near the start of the message.
-- `ctx.progress(done, total, message)`: writes the message text through the host-readable progress marker channel. The `done` and `total` fields are currently accepted for compatibility but not printed by the builder because synchronous HALion global/module execution makes numeric progress bursts misleading. Very long messages are shortened in the marker filename; keep essential context near the start of the message.
+- `ctx.log(message)`: prints a build script log line and writes an untruncated UTF-8 record to the host-readable progress log (or fallback progress marker). halionbridge treats build script log and progress lines as `info` output, so they remain visible at the default `HALIONBRIDGE_LOGLEVEL=info`.
+- `ctx.progress(done, total, message)`: writes the full UTF-8 message text through the host-readable progress log (or fallback progress marker). The `done` and `total` fields are currently accepted for compatibility and are not prepended by the builder.
 
 `ctx.progress` is build-script-defined progress. `done` and `total` can represent files, zones, presets, phases, or any other work unit meaningful to that build script.
 
@@ -150,7 +150,7 @@ If a build script throws an error, returns an invalid entrypoint, or returns an 
 
 `builder.lua` must not assume build script fields or build shapes such as `articulations`, `slots`, `wav`, velocity layers, round robin, key mapping, program presets, layer presets, sample zones, or output filenames.
 
-Console timestamps are host observation times. Because current build script entrypoints run as synchronous HALion global/module code, the host may log progress markers in bursts after HALion returns control instead of at the exact moment `ctx.progress()` was called.
+Console timestamps are host observation times. When `HALIONBRIDGE_PROGRESS_LOG` is active, a background host reader streams flushed lines live during synchronous HALion execution; when falling back to marker presets, the host may observe markers in bursts after HALion returns control.
 
 ## Example: Saving a Layer Preset
 

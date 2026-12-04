@@ -26,6 +26,7 @@ local RUN_BUILD = true
 
 local RUNTIME_ROOT_GLOBAL = "HALIONBRIDGE_RUNTIME_ROOT"
 local OUTPUT_ROOT_GLOBAL = "HALIONBRIDGE_OUTPUT_ROOT"
+local PROGRESS_LOG_GLOBAL = "HALIONBRIDGE_PROGRESS_LOG"
 local RUNTIME_ROOT_ENV = "HALIONBRIDGE_PRESET_DIR"
 
 local function normalizeDirectory(path)
@@ -105,6 +106,9 @@ if OUTPUT_ROOT == "" then
 end
 local STATUS_OK_PATH = scriptDir .. "halionbridge_status_ok.vstpreset"
 local STATUS_FAILED_PATH = scriptDir .. "halionbridge_status_failed.vstpreset"
+local PROGRESS_LOG_PATH = getGlobalString(PROGRESS_LOG_GLOBAL):gsub("\\", "/")
+local PROGRESS_LOG_FILE = nil
+local PROGRESS_LOG_DISABLED = (PROGRESS_LOG_PATH == "")
 local PROGRESS_SEQUENCE = 0
 local PROGRESS_WRITE_FAILURES = 0
 local MAX_PROGRESS_MESSAGE_BYTES = 88
@@ -243,18 +247,87 @@ local function encodeProgressMessage(message, byteBudget)
     end))
 end
 
+local function escapeProgressLogMessage(message)
+    -- Progress log records are single newline-delimited UTF-8 lines of the form
+    -- "<seq>\t<level>\t<escaped-message>\n". Only backslashes and control
+    -- characters that would break line/field framing are escaped, so arbitrary
+    -- UTF-8 text and long paths pass through without truncation.
+    message = tostring(message or "")
+    return (message:gsub("[\\\r\n\t%z]", {
+        ["\\"] = "\\\\",
+        ["\r"] = "\\r",
+        ["\n"] = "\\n",
+        ["\t"] = "\\t",
+        ["\0"] = "\\0",
+    }))
+end
+
+local function closeProgressLog()
+    if PROGRESS_LOG_FILE ~= nil then
+        pcall(PROGRESS_LOG_FILE.flush, PROGRESS_LOG_FILE)
+        pcall(PROGRESS_LOG_FILE.close, PROGRESS_LOG_FILE)
+        PROGRESS_LOG_FILE = nil
+    end
+end
+
+local function writeProgressLogLine(sequence, level, message)
+    -- When halionbridge supplies HALIONBRIDGE_PROGRESS_LOG inside HALion's
+    -- permitted user-script directory (below ./Documents/Steinberg), Lua writes
+    -- untruncated UTF-8 lines directly and flushes each record so the host's
+    -- background reader can stream them live. If io.open or writing fails, the
+    -- runner disables the file channel and falls back to marker presets.
+    if PROGRESS_LOG_DISABLED then
+        return false
+    end
+
+    if PROGRESS_LOG_FILE == nil then
+        local okOpen, handle = pcall(function()
+            return io.open(PROGRESS_LOG_PATH, "wb")
+        end)
+        if not okOpen or not handle then
+            PROGRESS_LOG_DISABLED = true
+            return false
+        end
+
+        PROGRESS_LOG_FILE = handle
+    end
+
+    local line = string.format("%d\t%s\t%s\n", sequence, level, escapeProgressLogMessage(message))
+    local okWrite, writeResult = pcall(PROGRESS_LOG_FILE.write, PROGRESS_LOG_FILE, line)
+    if not okWrite or not writeResult then
+        closeProgressLog()
+        PROGRESS_LOG_DISABLED = true
+        return false
+    end
+
+    local okFlush = pcall(PROGRESS_LOG_FILE.flush, PROGRESS_LOG_FILE)
+    if not okFlush then
+        closeProgressLog()
+        PROGRESS_LOG_DISABLED = true
+        return false
+    end
+
+    return true
+end
+
 local function writeProgress(kind, message)
-    -- The host polls these marker presets while HALion is processing. Writing
-    -- them with savePreset() keeps the communication path inside HALion APIs
-    -- that are known to be available to the Lua runtime.
+    -- Primary transport: append-only UTF-8 progress log in HALion's user script
+    -- directory, allowing arbitrary-length messages and live streaming.
+    -- Fallback transport: hex-encoded marker presets written with savePreset()
+    -- when HALIONBRIDGE_PROGRESS_LOG is unset or io.open is unavailable.
+    PROGRESS_SEQUENCE = PROGRESS_SEQUENCE + 1
+    local markerLevel = progressLevel(kind)
+
+    if writeProgressLogLine(PROGRESS_SEQUENCE, markerLevel, message) then
+        PROGRESS_WRITE_FAILURES = 0
+        return true
+    end
+
     if scriptDir == "" then
         return false
     end
 
-    PROGRESS_SEQUENCE = PROGRESS_SEQUENCE + 1
-
     local markerLayer = Layer()
-    local markerLevel = progressLevel(kind)
     local markerMessage = encodeProgressMessage(message, progressMessageByteBudget())
     local markerName = string.format("hbp_%06d_%s_%s", PROGRESS_SEQUENCE, markerLevel, markerMessage)
     local markerPath = scriptDir .. markerName .. ".vstpreset"
@@ -592,4 +665,6 @@ if RUN_BUILD then
     if not statusWritten then
         emitSafely("error", "Error: " .. tostring(statusError))
     end
+
+    closeProgressLog()
 end

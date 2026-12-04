@@ -13,6 +13,7 @@
 #include "PluginScan.h"
 #include "PresetInspection.h"
 #include "PresetRemap.h"
+#include "ProgressLog.h"
 #include "ProgressMarkers.h"
 #include "VstPresetMetadata.h"
 #include "VstPresetRender.h"
@@ -453,13 +454,46 @@ class ScopedTemporaryTextFile
     bool changed = false;
 };
 
+class ScopedTemporaryProgressLog
+{
+  public:
+    void prepare(const juce::File& scriptDirectory)
+    {
+        detail::deleteStaleProgressLogs(scriptDirectory);
+        file = scriptDirectory.getChildFile(juce::String(detail::kProgressLogFilePrefix) + juce::Uuid().toString() +
+                                            detail::kProgressLogFileExtension);
+        log::debug("HALion Lua progress log path: {}", file.getFullPathName().toStdString());
+    }
+
+    ~ScopedTemporaryProgressLog()
+    {
+        if (file != juce::File() && !detail::deleteProgressLogFile(file))
+            log::warn("Failed to remove temporary HALion Lua progress log: {}", file.getFullPathName().toStdString());
+    }
+
+    const juce::File& getFile() const noexcept
+    {
+        return file;
+    }
+
+  private:
+    juce::File file;
+};
+
 juce::String createRuntimeModuleTextForFile(const juce::File& runtimeRoot, const std::optional<juce::File>& outputRoot = std::nullopt,
-                                            const BuildSlice& slice = {})
+                                            const BuildSlice& slice = {}, const std::optional<juce::File>& progressLogFile = std::nullopt)
 {
     auto root = runtimeRoot.getFullPathName().replace("\\", "/");
     auto output = juce::String();
     if (outputRoot)
         output = outputRoot->getFullPathName().replace("\\", "/");
+
+    auto progressLogText = juce::String("HALIONBRIDGE_PROGRESS_LOG = nil\n\n");
+    if (progressLogFile && *progressLogFile != juce::File())
+    {
+        const auto progressPath = progressLogFile->getFullPathName().replace("\\", "/");
+        progressLogText = juce::String("HALIONBRIDGE_PROGRESS_LOG = ") + luaQuotedString(progressPath) + "\n\n";
+    }
 
     auto sliceText = juce::String();
     if (slice.enabled())
@@ -501,7 +535,7 @@ juce::String createRuntimeModuleTextForFile(const juce::File& runtimeRoot, const
            "    outputRoot = outputRoot .. \"/\"\n"
            "end\n"
            "HALIONBRIDGE_OUTPUT_ROOT = outputRoot ~= \"\" and outputRoot or nil\n\n" +
-           sliceText +
+           progressLogText + sliceText +
            "local runtimePathPrefix = runtimeRoot .. \"?.lua;\" .. runtimeRoot .. \"?/init.lua;\"\n"
            "if not package.path:find(runtimePathPrefix, 1, true) then\n"
            "    package.path = runtimePathPrefix .. package.path\n"
@@ -510,12 +544,22 @@ juce::String createRuntimeModuleTextForFile(const juce::File& runtimeRoot, const
            "local ok, result = pcall(require, \"halionbridge_builder\")\n"
            "package.loaded[\"halionbridge_runtime\"] = nil\n"
            "if not ok then\n"
-           "    error(\n"
+           "    local message =\n"
            "        \"halionbridge runtime failed while loading halionbridge_builder.lua.\\n\" ..\n"
            "        \"Runtime root: \" .. runtimeRoot .. \"\\n\" ..\n"
            "        \"package.path:\\n\" .. tostring(package.path) .. \"\\n\" ..\n"
            "        \"Original error:\\n\" .. tostring(result)\n"
-           "    )\n"
+           "    if type(HALIONBRIDGE_PROGRESS_LOG) == \"string\" and HALIONBRIDGE_PROGRESS_LOG ~= \"\" then\n"
+           "        local okOpen, handle = pcall(function() return io.open(HALIONBRIDGE_PROGRESS_LOG, \"wb\") end)\n"
+           "        if okOpen and handle then\n"
+           "            local escaped = message:gsub(\"[\\\\\\r\\n\\t%z]\", { [\"\\\\\"] = \"\\\\\\\\\", [\"\\r\"] = \"\\\\r\", [\"\\n\"] "
+           "= \"\\\\n\", [\"\\t\"] = \"\\\\t\", [\"\\0\"] = \"\\\\0\" })\n"
+           "            pcall(handle.write, handle, \"0\\te\\t\" .. escaped .. \"\\n\")\n"
+           "            pcall(handle.flush, handle)\n"
+           "            pcall(handle.close, handle)\n"
+           "        end\n"
+           "    end\n"
+           "    error(message)\n"
            "end\n";
 }
 
@@ -561,11 +605,14 @@ class ScopedPresetRuntimeRoot
         workingDirectoryChanged = true;
 
         const auto scriptDirectory = getHalionUserScriptDirectory();
+        progressLog.prepare(scriptDirectory);
         const auto runtimeModuleFile = scriptDirectory.getChildFile(kRuntimeModuleFileName);
         const auto builderModuleFile = scriptDirectory.getChildFile(kBuilderModuleFileName);
 
-        if (!runtimeModule.write(runtimeModuleFile, createRuntimeModuleTextForFile(runtimeRoot, outputRootIn, slice),
-                                 "halionbridge runtime module"))
+        if (!runtimeModule.write(
+                runtimeModuleFile,
+                createRuntimeModuleTextForFile(runtimeRoot, outputRootIn, slice, std::optional<juce::File>(progressLog.getFile())),
+                "halionbridge runtime module"))
             return;
 
         if (!builderModule.write(builderModuleFile, getEmbeddedBuilderModuleText(), "halionbridge builder module"))
@@ -604,11 +651,17 @@ class ScopedPresetRuntimeRoot
         return failureResult;
     }
 
+    const juce::File& getProgressLogFile() const noexcept
+    {
+        return progressLog.getFile();
+    }
+
   private:
     juce::InterProcessLock scriptDirectoryLock{kScriptDirectoryLockName};
     juce::File runtimeRoot;
     juce::File previousWorkingDirectory;
     std::optional<juce::String> previousEnvironmentValue;
+    ScopedTemporaryProgressLog progressLog;
     ScopedTemporaryTextFile builderModule;
     ScopedTemporaryTextFile runtimeModule;
     RunResult failureResult = RunResult::runtimeSetupFailed;
@@ -633,9 +686,12 @@ class ScopedPresetRemapRuntimeRoot
         lockAcquired = true;
 
         const auto scriptDirectory = getHalionUserScriptDirectory();
+        progressLog.prepare(scriptDirectory);
+        auto runtimeConfig = config;
+        runtimeConfig.progressLogPath = toStdPath(progressLog.getFile());
         const auto runtimeModuleFile = scriptDirectory.getChildFile(kRuntimeModuleFileName);
         const auto remapModuleFile = scriptDirectory.getChildFile(kPresetRemapModuleFileName);
-        const auto runtimeTextSource = detail::createPresetRemapRuntimeModuleText(config);
+        const auto runtimeTextSource = detail::createPresetRemapRuntimeModuleText(runtimeConfig);
         const auto runtimeText = juce::String::fromUTF8(runtimeTextSource.c_str());
 
         if (!runtimeModule.write(runtimeModuleFile, runtimeText, "halionbridge preset-remap runtime module"))
@@ -666,8 +722,14 @@ class ScopedPresetRemapRuntimeRoot
         return failureResult;
     }
 
+    const juce::File& getProgressLogFile() const noexcept
+    {
+        return progressLog.getFile();
+    }
+
   private:
     juce::InterProcessLock scriptDirectoryLock{kScriptDirectoryLockName};
+    ScopedTemporaryProgressLog progressLog;
     ScopedTemporaryTextFile remapModule;
     ScopedTemporaryTextFile runtimeModule;
     RunResult failureResult = RunResult::runtimeSetupFailed;
@@ -690,9 +752,12 @@ class ScopedPresetInspectionRuntimeRoot
         lockAcquired = true;
 
         const auto scriptDirectory = getHalionUserScriptDirectory();
+        progressLog.prepare(scriptDirectory);
+        auto runtimeConfig = config;
+        runtimeConfig.progressLogPath = toStdPath(progressLog.getFile());
         const auto runtimeModuleFile = scriptDirectory.getChildFile(kRuntimeModuleFileName);
         const auto inspectionModuleFile = scriptDirectory.getChildFile(kPresetInspectionModuleFileName);
-        const auto runtimeTextSource = detail::createVstPresetInspectionRuntimeModuleText(config);
+        const auto runtimeTextSource = detail::createVstPresetInspectionRuntimeModuleText(runtimeConfig);
         const auto runtimeText = juce::String::fromUTF8(runtimeTextSource.c_str());
 
         if (!runtimeModule.write(runtimeModuleFile, runtimeText, "halionbridge preset-inspection runtime module"))
@@ -723,8 +788,14 @@ class ScopedPresetInspectionRuntimeRoot
         return failureResult;
     }
 
+    const juce::File& getProgressLogFile() const noexcept
+    {
+        return progressLog.getFile();
+    }
+
   private:
     juce::InterProcessLock scriptDirectoryLock{kScriptDirectoryLockName};
+    ScopedTemporaryProgressLog progressLog;
     ScopedTemporaryTextFile inspectionModule;
     ScopedTemporaryTextFile runtimeModule;
     RunResult failureResult = RunResult::runtimeSetupFailed;
@@ -943,12 +1014,19 @@ void logBuildWaitConfiguration(const BuildMarkerSet& markers, const AppOptions& 
 }
 
 BuildWaitResult waitForBuildCompletion(juce::AudioPluginInstance& plugin, const AppOptions& options, const BuildMarkerSet& markers,
-                                       PluginWindow* window, bool& closeRequested, juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+                                       PluginWindow* window, bool& closeRequested, juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi,
+                                       detail::ScopedProgressLogTailer* progressTailer, const bool logCompletionAtInfo)
 {
     auto startTime = juce::Time::getMillisecondCounterHiRes();
     double lastProgressLog = 0.0;
     double lastMarkerPoll = -kMarkerPollIntervalSeconds;
     auto seenProgressMarkers = markers.staleProgressMarkerNames;
+
+    auto flushProgressLog = [&]()
+    {
+        if (progressTailer != nullptr)
+            progressTailer->flushNow();
+    };
 
     while (true)
     {
@@ -960,6 +1038,7 @@ BuildWaitResult waitForBuildCompletion(juce::AudioPluginInstance& plugin, const 
         auto elapsed = (juce::Time::getMillisecondCounterHiRes() - startTime) / 1000.0;
         if (isStopRequested())
         {
+            flushProgressLog();
             detail::logNewProgressMarkers(markers.builderRoot, seenProgressMarkers);
             log::warn("HALion Lua build stopped by user request.");
             return {.failureResult = RunResult::stopped};
@@ -972,11 +1051,13 @@ BuildWaitResult waitForBuildCompletion(juce::AudioPluginInstance& plugin, const 
 
             if (markers.failedMarkerBaseline.hasChanged())
             {
+                flushProgressLog();
                 detail::logNewProgressMarkers(markers.builderRoot, seenProgressMarkers);
                 log::error("HALion build failure marker written: {}", markers.failedMarkerFile.getFullPathName().toStdString());
                 log::debug("Draining HALion Lua progress markers after terminal failure marker...");
                 auto drained = detail::drainProgressMarkers(markers.builderRoot, seenProgressMarkers, kTerminalProgressDrainMaxMs,
                                                             kTerminalProgressDrainQuietMs);
+                flushProgressLog();
                 if (drained.failed > 0)
                     log::warn("HALion Lua progress marker drain left {} marker(s) behind.", drained.failed);
                 return {.succeeded = false, .completionReceived = true, .failureResult = RunResult::buildFailed};
@@ -984,14 +1065,19 @@ BuildWaitResult waitForBuildCompletion(juce::AudioPluginInstance& plugin, const 
 
             if (markers.okMarkerBaseline.hasChanged())
             {
+                flushProgressLog();
                 detail::logNewProgressMarkers(markers.builderRoot, seenProgressMarkers);
                 log::debug("HALion build completion marker written: {}", markers.okMarkerFile.getFullPathName().toStdString());
                 log::debug("Draining HALion Lua progress markers after terminal success marker...");
                 auto drained = detail::drainProgressMarkers(markers.builderRoot, seenProgressMarkers, kTerminalProgressDrainMaxMs,
                                                             kTerminalProgressDrainQuietMs);
+                flushProgressLog();
                 if (drained.failed > 0)
                     log::warn("HALion Lua progress marker drain left {} marker(s) behind.", drained.failed);
-                log::info("HALion Lua build completed.");
+                if (logCompletionAtInfo)
+                    log::info("HALion Lua build completed.");
+                else
+                    log::debug("HALion Lua build slice completed.");
                 return {.succeeded = true, .completionReceived = true, .failureResult = RunResult::success};
             }
         }
@@ -1004,12 +1090,14 @@ BuildWaitResult waitForBuildCompletion(juce::AudioPluginInstance& plugin, const 
 
         if (options.timeoutSeconds > 0 && elapsed >= static_cast<double>(options.timeoutSeconds))
         {
+            flushProgressLog();
             log::error("Timed out waiting for HALion build completion after {} seconds.", options.timeoutSeconds);
             return {.failureResult = RunResult::timedOut};
         }
 
         if (options.showGui && window != nullptr && closeRequested)
         {
+            flushProgressLog();
             log::error("GUI window closed before HALion build completion.");
             return {.failureResult = RunResult::stopped};
         }
@@ -1749,10 +1837,12 @@ bool isStopRequested() noexcept
 
 struct Bridge::Impl
 {
-    RunResult runDetailed(const AppOptions& options);
-    RunResult runSingleInvocation(const AppOptions& options, const juce::File& runtimeRoot, const BuildSlice& slice);
-    RunResult runChunkedInProcess(const AppOptions& options, const juce::File& runtimeRoot, std::span<const BuildSlice> slices);
-    RunResult runChunkedInWorkers(const AppOptions& options, std::span<const BuildSlice> slices);
+    RunResult runDetailed(const AppOptions& options, bool isNestedOrchestration = false);
+    RunResult runSingleInvocation(const AppOptions& options, const juce::File& runtimeRoot, const BuildSlice& slice,
+                                  bool logCompletionAtInfo = true);
+    RunResult runChunkedInProcess(const AppOptions& options, const juce::File& runtimeRoot, std::span<const BuildSlice> slices,
+                                  bool isNestedOrchestration = false);
+    RunResult runChunkedInWorkers(const AppOptions& options, std::span<const BuildSlice> slices, bool isNestedOrchestration = false);
     RunResult runWorkerInvocation(const AppOptions& options, const BuildSlice& slice);
     RunResult remapVstPresetsDetailed(const VstPresetRemapOptions& options);
     RunResult runPresetRemapInvocation(const VstPresetRemapOptions& options, const detail::PresetRemapRuntimeConfig& config);
@@ -1767,7 +1857,8 @@ struct Bridge::Impl
     bool loadPlugin(const juce::File& pluginFile, const VstPresetRemapOptions& options);
     bool applyVstPresetData(const juce::MemoryBlock& presetData);
     bool prepareRenderPreset(const juce::MemoryBlock& presetData, const VstPresetRenderOptions& options, std::string& error);
-    RunResult runProcessingLoop(const AppOptions& options, const juce::File& builderRoot);
+    RunResult runProcessingLoop(const AppOptions& options, const juce::File& builderRoot, const juce::File& progressLogFile = {},
+                                bool logCompletionAtInfo = true);
 
     juce::AudioPluginFormatManager formatManager;
     std::unique_ptr<juce::AudioPluginInstance> pluginInstance;
@@ -1900,10 +1991,15 @@ std::string Bridge::createRuntimeModuleText(const std::filesystem::path& runtime
         createRuntimeModuleTextForFile(toJuceFile(runtimeRoot), std::nullopt, BuildSlice{sliceStart, sliceCount, totalScripts}));
 }
 
-RunResult Bridge::Impl::runDetailed(const AppOptions& options)
+RunResult Bridge::Impl::runDetailed(const AppOptions& options, const bool isNestedOrchestration)
 {
     setCrashDiagnosticPhase("halionbridge::run startup");
-    log::info("Starting halionbridge {}...", getBuildInfo().versionString);
+    const auto isBuildWorker = detail::AppOptionsAccess::isBuildWorkerMode(options);
+    const auto suppressTopLevelBanners = isBuildWorker || isNestedOrchestration;
+    if (!suppressTopLevelBanners)
+        log::info("Starting halionbridge {}...", getBuildInfo().versionString);
+    else
+        log::debug("Starting halionbridge {} ({})...", getBuildInfo().versionString, isBuildWorker ? "build worker" : "nested build");
 
     if (!options.buildDirectory)
     {
@@ -1946,7 +2042,10 @@ RunResult Bridge::Impl::runDetailed(const AppOptions& options)
             return RunResult::invalidOptions;
         }
 
-        log::info("Build output directory: {}", outputRoot.getFullPathName().toStdString());
+        if (!suppressTopLevelBanners)
+            log::info("Build output directory: {}", outputRoot.getFullPathName().toStdString());
+        else
+            log::debug("Build output directory: {}", outputRoot.getFullPathName().toStdString());
     }
 
     const auto effectiveOutputDirectory = options.outputDirectory.value_or(*options.buildDirectory);
@@ -1982,30 +2081,35 @@ RunResult Bridge::Impl::runDetailed(const AppOptions& options)
             return RunResult::invalidOptions;
         }
 
-        return runSingleInvocation(options, runtimeRoot, BuildSlice{sliceStart, sliceCount, sliceTotal});
+        return runSingleInvocation(options, runtimeRoot, BuildSlice{sliceStart, sliceCount, sliceTotal}, false);
     }
 
     if (slices.empty())
     {
         log::warn("Could not statically split {} into build chunks; running it as one HALion Lua invocation.", kBuildFileName);
-        return runSingleInvocation(options, runtimeRoot, {});
+        return runSingleInvocation(options, runtimeRoot, {}, !isNestedOrchestration);
     }
 
-    log::info("Running {} Lua build script file(s) in {} chunk(s) of up to {}.", static_cast<int>(moduleNames.size()),
-              static_cast<int>(slices.size()), chunkSize);
+    if (!isNestedOrchestration)
+        log::info("Running {} Lua build script file(s) in {} chunk(s) of up to {}.", static_cast<int>(moduleNames.size()),
+                  static_cast<int>(slices.size()), chunkSize);
+    else
+        log::debug("Running {} Lua build script file(s) in {} chunk(s) of up to {}.", static_cast<int>(moduleNames.size()),
+                   static_cast<int>(slices.size()), chunkSize);
 
     if (!options.showGui && !options.noKill)
     {
         if (options.executableFile)
-            return runChunkedInWorkers(options, slices);
+            return runChunkedInWorkers(options, slices, isNestedOrchestration);
 
         log::warn("No executable path is available; running HALion chunks in-process without hard Ctrl+C isolation.");
     }
 
-    return runChunkedInProcess(options, runtimeRoot, slices);
+    return runChunkedInProcess(options, runtimeRoot, slices, isNestedOrchestration);
 }
 
-RunResult Bridge::Impl::runChunkedInProcess(const AppOptions& options, const juce::File& runtimeRoot, std::span<const BuildSlice> slices)
+RunResult Bridge::Impl::runChunkedInProcess(const AppOptions& options, const juce::File& runtimeRoot, std::span<const BuildSlice> slices,
+                                            const bool isNestedOrchestration)
 {
     auto failedChunks = 0;
     auto lastFailure = RunResult::success;
@@ -2020,10 +2124,14 @@ RunResult Bridge::Impl::runChunkedInProcess(const AppOptions& options, const juc
         }
 
         const auto& slice = slices[i];
-        log::info("Starting build chunk {}/{}: entries {}-{} of {}.", static_cast<int>(i + 1), static_cast<int>(slices.size()), slice.start,
-                  slice.end(), slice.total);
+        if (!isNestedOrchestration)
+            log::info("Starting build chunk {}/{}: entries {}-{} of {}.", static_cast<int>(i + 1), static_cast<int>(slices.size()),
+                      slice.start, slice.end(), slice.total);
+        else
+            log::debug("Starting build chunk {}/{}: entries {}-{} of {}.", static_cast<int>(i + 1), static_cast<int>(slices.size()),
+                       slice.start, slice.end(), slice.total);
 
-        const auto result = runSingleInvocation(options, runtimeRoot, slice);
+        const auto result = runSingleInvocation(options, runtimeRoot, slice, false);
         if (result == RunResult::success)
         {
             if (isStopRequested())
@@ -2033,7 +2141,10 @@ RunResult Bridge::Impl::runChunkedInProcess(const AppOptions& options, const juc
                 return RunResult::stopped;
             }
 
-            log::info("Build chunk {}/{} completed.", static_cast<int>(i + 1), static_cast<int>(slices.size()));
+            if (!isNestedOrchestration)
+                log::info("Build chunk {}/{} completed.", static_cast<int>(i + 1), static_cast<int>(slices.size()));
+            else
+                log::debug("Build chunk {}/{} completed.", static_cast<int>(i + 1), static_cast<int>(slices.size()));
             continue;
         }
 
@@ -2055,11 +2166,14 @@ RunResult Bridge::Impl::runChunkedInProcess(const AppOptions& options, const juc
         return lastFailure == RunResult::success ? RunResult::buildFailed : lastFailure;
     }
 
-    log::info("HALion Lua build completed.");
+    if (!isNestedOrchestration)
+        log::info("HALion Lua build completed.");
+    else
+        log::debug("HALion Lua build completed.");
     return RunResult::success;
 }
 
-RunResult Bridge::Impl::runChunkedInWorkers(const AppOptions& options, std::span<const BuildSlice> slices)
+RunResult Bridge::Impl::runChunkedInWorkers(const AppOptions& options, std::span<const BuildSlice> slices, const bool isNestedOrchestration)
 {
     auto failedChunks = 0;
     auto lastFailure = RunResult::success;
@@ -2074,8 +2188,12 @@ RunResult Bridge::Impl::runChunkedInWorkers(const AppOptions& options, std::span
         }
 
         const auto& slice = slices[i];
-        log::info("Starting build chunk {}/{}: entries {}-{} of {}.", static_cast<int>(i + 1), static_cast<int>(slices.size()), slice.start,
-                  slice.end(), slice.total);
+        if (!isNestedOrchestration)
+            log::info("Starting build chunk {}/{}: entries {}-{} of {}.", static_cast<int>(i + 1), static_cast<int>(slices.size()),
+                      slice.start, slice.end(), slice.total);
+        else
+            log::debug("Starting build chunk {}/{}: entries {}-{} of {}.", static_cast<int>(i + 1), static_cast<int>(slices.size()),
+                       slice.start, slice.end(), slice.total);
 
         const auto result = runWorkerInvocation(options, slice);
         if (result == RunResult::success)
@@ -2087,7 +2205,10 @@ RunResult Bridge::Impl::runChunkedInWorkers(const AppOptions& options, std::span
                 return RunResult::stopped;
             }
 
-            log::info("Build chunk {}/{} completed.", static_cast<int>(i + 1), static_cast<int>(slices.size()));
+            if (!isNestedOrchestration)
+                log::info("Build chunk {}/{} completed.", static_cast<int>(i + 1), static_cast<int>(slices.size()));
+            else
+                log::debug("Build chunk {}/{} completed.", static_cast<int>(i + 1), static_cast<int>(slices.size()));
             continue;
         }
 
@@ -2112,7 +2233,10 @@ RunResult Bridge::Impl::runChunkedInWorkers(const AppOptions& options, std::span
         return lastFailure == RunResult::success ? RunResult::buildFailed : lastFailure;
     }
 
-    log::info("HALion Lua build completed.");
+    if (!isNestedOrchestration)
+        log::info("HALion Lua build completed.");
+    else
+        log::debug("HALion Lua build completed.");
     return RunResult::success;
 }
 
@@ -2257,7 +2381,8 @@ RunResult Bridge::Impl::runWorkerInvocation(const AppOptions& options, const Bui
     return *result;
 }
 
-RunResult Bridge::Impl::runSingleInvocation(const AppOptions& options, const juce::File& runtimeRoot, const BuildSlice& slice)
+RunResult Bridge::Impl::runSingleInvocation(const AppOptions& options, const juce::File& runtimeRoot, const BuildSlice& slice,
+                                            const bool logCompletionAtInfo)
 {
     pluginInstance = nullptr;
 
@@ -2303,7 +2428,7 @@ RunResult Bridge::Impl::runSingleInvocation(const AppOptions& options, const juc
         juce::MessageManager::getInstance()->runDispatchLoopUntil(kInitialMessagePumpMs);
     }
 
-    return runProcessingLoop(options, runtimeRoot);
+    return runProcessingLoop(options, runtimeRoot, presetRuntimeRoot.getProgressLogFile(), logCompletionAtInfo);
 }
 
 bool Bridge::run(const AppOptions& options)
@@ -3763,7 +3888,7 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         return finishWithFailure(RunResult::runtimeSetupFailed);
     }
     log::info("Validating macro donor in HALion before processing {} pending preset(s).", pending.size());
-    const auto preflightResult = runDetailed(runtimeOptions);
+    const auto preflightResult = runDetailed(runtimeOptions, true);
     if (preflightResult != RunResult::success)
     {
         auto preflightReceiptText = std::string{};
@@ -3830,7 +3955,7 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         }
 
         log::info("Starting macro-page save phase {}/{} with {} preset(s).", chunk + 1, chunkCount, expectedIndices.size());
-        const auto saveResult = runDetailed(runtimeOptions);
+        const auto saveResult = runDetailed(runtimeOptions, true);
         auto saveReceiptText = std::string{};
         if (!detail::readMacroPageInjectionReceiptFile(receiptPath, saveReceiptText, error))
         {
@@ -3860,7 +3985,7 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
             return finishWithFailure(RunResult::runtimeSetupFailed);
         }
         log::info("Starting macro-page validation phase {}/{}.", chunk + 1, chunkCount);
-        const auto validationResult = runDetailed(runtimeOptions);
+        const auto validationResult = runDetailed(runtimeOptions, true);
         auto validationReceiptText = std::string{};
         if (!detail::readMacroPageInjectionReceiptFile(receiptPath, validationReceiptText, error))
         {
@@ -4008,7 +4133,7 @@ RunResult Bridge::Impl::runPresetRemapInvocation(const VstPresetRemapOptions& op
         juce::MessageManager::getInstance()->runDispatchLoopUntil(kInitialMessagePumpMs);
     }
 
-    return runProcessingLoop(runtimeOptions, toJuceFile(config.runtimeRoot));
+    return runProcessingLoop(runtimeOptions, toJuceFile(config.runtimeRoot), presetRuntimeRoot.getProgressLogFile());
 }
 
 RunResult Bridge::Impl::runPresetInspectionInvocation(const VstPresetInspectionOptions& options,
@@ -4054,7 +4179,7 @@ RunResult Bridge::Impl::runPresetInspectionInvocation(const VstPresetInspectionO
         juce::MessageManager::getInstance()->runDispatchLoopUntil(kInitialMessagePumpMs);
     }
 
-    return runProcessingLoop(runtimeOptions, toJuceFile(config.runtimeRoot));
+    return runProcessingLoop(runtimeOptions, toJuceFile(config.runtimeRoot), presetRuntimeRoot.getProgressLogFile());
 }
 
 bool Bridge::Impl::loadPlugin(const juce::File& pluginFile, const AppOptions& options, const double sampleRate, const int blockSize)
@@ -4245,7 +4370,8 @@ bool Bridge::Impl::applyVstPresetData(const juce::MemoryBlock& presetData)
     return false;
 }
 
-RunResult Bridge::Impl::runProcessingLoop(const AppOptions& options, const juce::File& builderRoot)
+RunResult Bridge::Impl::runProcessingLoop(const AppOptions& options, const juce::File& builderRoot, const juce::File& progressLogFile,
+                                          const bool logCompletionAtInfo)
 {
     if (!pluginInstance)
         return RunResult::pluginLoadFailed;
@@ -4258,6 +4384,7 @@ RunResult Bridge::Impl::runProcessingLoop(const AppOptions& options, const juce:
 
     std::unique_ptr<juce::AudioProcessorEditor> editor;
     std::unique_ptr<PluginWindow> window;
+    std::unique_ptr<detail::ScopedProgressLogTailer> progressTailer;
     bool closeRequested = false;
 
     if (options.showGui)
@@ -4303,6 +4430,9 @@ RunResult Bridge::Impl::runProcessingLoop(const AppOptions& options, const juce:
 
     auto finishProcessing = [&](const RunResult result, const BuildMarkerSet* markersToClean = nullptr)
     {
+        if (progressTailer)
+            progressTailer->stopAndDrain();
+
         if (window)
         {
             window->setVisible(false);
@@ -4327,6 +4457,9 @@ RunResult Bridge::Impl::runProcessingLoop(const AppOptions& options, const juce:
     if (!markers)
         return finishProcessing(RunResult::runtimeSetupFailed);
 
+    if (progressLogFile != juce::File())
+        progressTailer = std::make_unique<detail::ScopedProgressLogTailer>(progressLogFile);
+
     const auto stateApplied = applyVstPresetData(makeEmbeddedBootstrapPresetData());
 
     if (stateApplied)
@@ -4341,7 +4474,8 @@ RunResult Bridge::Impl::runProcessingLoop(const AppOptions& options, const juce:
                                     kBlockSize);
     juce::MidiBuffer midi;
 
-    auto waitResult = waitForBuildCompletion(*pluginInstance, options, *markers, window.get(), closeRequested, buffer, midi);
+    auto waitResult = waitForBuildCompletion(*pluginInstance, options, *markers, window.get(), closeRequested, buffer, midi,
+                                             progressTailer.get(), logCompletionAtInfo);
 
     if (options.noKill)
         holdPluginAliveForInspection(*pluginInstance, options, window.get(), closeRequested, buffer, midi);

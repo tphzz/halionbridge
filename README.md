@@ -55,7 +55,7 @@ For source formats such as SFZ and Yamaha DX7 SysEx, halionbridge can also gener
 * **Batch Audio Preview Rendering:** `halionbridge render-vstpresets` renders the complete preset/MIDI matrix without opening an audio device, compensates HALion's reported latency, and supports resumable isolated workers.
 * **Macro-Page Injection Processing:** `halionbridge inject-macro-page` transactionally applies a macro page from a prepared Program donor to a tree of HALion Sonic Program presets while retaining each source Program's content, persistent root state, Quick Controls, relative path, and metadata.
 * **Preset Metadata CSV Editing:** `halionbridge vstpreset-metadata` reads and rewrites VST3 preset `Info` metadata offline, preserving the HALion program data in the preset file.
-* **Marker-Based Status Detection:** Tracks build progress and completion by waiting for HALion to write `.vstpreset` status markers into the build directory. Temporary progress markers are automatically cleaned up, while failure markers are preserved for diagnostics.
+* **Live Progress & Status Detection:** Streams untruncated UTF-8 progress output live from HALion while tracking build completion through `.vstpreset` status markers. Temporary progress logs and fallback progress markers are cleaned up automatically, while failure markers are preserved for diagnostics.
 * **Embedded Bootstrap:** Automatically applies the bundled HALion bootstrap `.vstpreset` internally, meaning users only ever need to pass their target build directory to the CLI.
 * **Generic Script Delegation:** The embedded builder acts as a blank slate; it simply loads the modules listed in `halionbridge_build.lua`, leaving the actual decision of *what* to build entirely to the Lua scripts.
 
