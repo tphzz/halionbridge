@@ -1,6 +1,8 @@
 #include "VstPresetMetadata.h"
 
+#include "Log.h"
 #include "PathUtils.h"
+#include "halionbridge/BuildInfo.h"
 
 #include <CLI/CLI.hpp>
 #include <juce_core/juce_core.h>
@@ -8,7 +10,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -19,6 +23,8 @@
 #include <sstream>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <unordered_set>
 
 #if JUCE_WINDOWS
 #include <windows.h>
@@ -42,6 +48,17 @@ constexpr std::string_view kVstPresetExtension = ".vstpreset";
 constexpr std::size_t kVstPresetHeaderSize = 48;
 constexpr std::size_t kVstPresetListEntrySize = 20;
 constexpr std::int32_t kVstPresetFormatVersion = 1;
+constexpr auto kMetadataProgressLogInterval = std::chrono::seconds{2};
+constexpr std::size_t kMetadataMaxWorkerThreads = 8;
+
+std::size_t metadataWorkerCount(const std::size_t workItems)
+{
+    if (workItems <= 1)
+        return 1;
+    const auto hardware = static_cast<std::size_t>(std::thread::hardware_concurrency());
+    const auto bounded = std::clamp<std::size_t>(hardware == 0 ? 4 : hardware, 1, kMetadataMaxWorkerThreads);
+    return std::min(workItems, bounded);
+}
 
 struct CsvTable
 {
@@ -292,18 +309,36 @@ PresetScanResult scanVstPresetFiles(const std::filesystem::path& inputDirectory,
         result.files.push_back({entry.path(), relative, relativeText});
     };
 
+    log::info("Scanning input directory {} ({})...", inputDirectory.string(), recursive ? "recursive" : "top-level");
+    auto nextProgressLog = std::chrono::steady_clock::now() + kMetadataProgressLogInterval;
+    const auto maybeLogScanProgress = [&]()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextProgressLog)
+        {
+            log::info("Scanning input directory: {} .vstpreset file(s) found so far...", result.files.size());
+            nextProgressLog = now + kMetadataProgressLogInterval;
+        }
+    };
+
     if (recursive)
     {
         for (std::filesystem::recursive_directory_iterator it(normalizedRoot, std::filesystem::directory_options::skip_permission_denied,
                                                               ec);
              !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+        {
             addFile(*it);
+            maybeLogScanProgress();
+        }
     }
     else
     {
         for (std::filesystem::directory_iterator it(normalizedRoot, std::filesystem::directory_options::skip_permission_denied, ec);
              !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+        {
             addFile(*it);
+            maybeLogScanProgress();
+        }
     }
 
     if (ec)
@@ -599,17 +634,30 @@ bool updateMetadataXml(const std::optional<std::string>& originalXml, const std:
     return true;
 }
 
-bool writeBinaryFileAtomically(const std::filesystem::path& destination, const std::vector<std::byte>& bytes, std::string& error)
+bool writeBinaryFileAtomically(const std::filesystem::path& destination, const std::vector<std::byte>& bytes, std::string& error,
+                               const bool ensureParentDirectory = true)
 {
     std::error_code ec;
-    std::filesystem::create_directories(destination.parent_path(), ec);
-    if (ec)
+#if JUCE_WINDOWS
+    const auto filesystemDestination = toFilesystemAccessPath(destination);
+#else
+    const auto& filesystemDestination = destination;
+#endif
+    if (ensureParentDirectory)
     {
-        error = "Could not create output directory " + destination.parent_path().string() + ": " + ec.message();
-        return false;
+        const auto parent = destination.parent_path();
+        if (!parent.empty())
+        {
+            std::filesystem::create_directories(toFilesystemAccessPath(parent), ec);
+            if (ec)
+            {
+                error = "Could not create output directory " + parent.string() + ": " + ec.message();
+                return false;
+            }
+        }
     }
 
-    if (std::filesystem::exists(destination, ec))
+    if (std::filesystem::exists(filesystemDestination, ec))
     {
         error = "Refusing to overwrite existing output preset: " + destination.string();
         return false;
@@ -621,11 +669,16 @@ bool writeBinaryFileAtomically(const std::filesystem::path& destination, const s
     }
 
     const auto temporary = destination.parent_path() / (destination.filename().string() + ".halionbridge.tmp");
-    std::filesystem::remove(temporary, ec);
+#if JUCE_WINDOWS
+    const auto filesystemTemporary = toFilesystemAccessPath(temporary);
+#else
+    const auto& filesystemTemporary = temporary;
+#endif
+    std::filesystem::remove(filesystemTemporary, ec);
     ec.clear();
 
     {
-        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+        std::ofstream stream(filesystemTemporary, std::ios::binary | std::ios::trunc);
         if (!stream)
         {
             error = "Could not create temporary output preset: " + temporary.string();
@@ -636,16 +689,16 @@ bool writeBinaryFileAtomically(const std::filesystem::path& destination, const s
         if (!stream)
         {
             error = "Could not write temporary output preset: " + temporary.string();
-            std::filesystem::remove(temporary, ec);
+            std::filesystem::remove(filesystemTemporary, ec);
             return false;
         }
     }
 
-    std::filesystem::rename(temporary, destination, ec);
+    std::filesystem::rename(filesystemTemporary, filesystemDestination, ec);
     if (ec)
     {
         error = "Could not move temporary preset into place at " + destination.string() + ": " + ec.message();
-        std::filesystem::remove(temporary, ec);
+        std::filesystem::remove(filesystemTemporary, ec);
         return false;
     }
 
@@ -802,7 +855,8 @@ std::vector<std::byte> rebuildPresetWithInfoChunk(const VstPresetContainer& cont
 }
 
 bool rewritePresetMetadata(const std::filesystem::path& source, const std::filesystem::path& destination,
-                           const std::unordered_map<std::string, std::string>& updates, std::string& error)
+                           const std::unordered_map<std::string, std::string>& updates, std::string& error,
+                           const bool ensureParentDirectory = true)
 {
     VstPresetContainer container;
     if (!parseVstPresetContainer(source, container, error))
@@ -816,7 +870,7 @@ bool rewritePresetMetadata(const std::filesystem::path& source, const std::files
     }
 
     const auto outputBytes = rebuildPresetWithInfoChunk(container, std::optional<std::string>{std::move(updatedXml)});
-    return writeBinaryFileAtomically(destination, outputBytes, error);
+    return writeBinaryFileAtomically(destination, outputBytes, error, ensureParentDirectory);
 }
 
 bool writeTextFileAtomically(const std::filesystem::path& destination, const std::string& text, const bool overwrite, std::string& error)
@@ -1112,36 +1166,81 @@ std::optional<std::filesystem::path> makeOutputRelativePath(const std::filesyste
 
 int runExportCommand(const VstPresetMetadataOptions& options, std::vector<CliDiagnostic>& diagnostics)
 {
+    log::info("Starting halionbridge VSTPreset metadata export {}...", getBuildInfo().versionString);
+
     const auto scan = scanVstPresetFiles(options.inputDirectory, options.recursive);
     for (const auto& error : scan.errors)
         addError(diagnostics, error);
     if (!diagnostics.empty())
         return 1;
 
-    std::vector<VstPresetMetadataRecord> records;
-    for (const auto& file : scan.files)
+    const auto totalFiles = scan.files.size();
+    log::info("Found {} .vstpreset file(s). Reading preset metadata...", totalFiles);
+
+    std::vector<VstPresetMetadataRecord> records(totalFiles);
+    std::vector<std::string> fileErrors(totalFiles);
+    std::atomic<std::size_t> nextIndex{0};
+    std::atomic<std::size_t> completedCount{0};
+
+    const auto workerCount = metadataWorkerCount(totalFiles);
+    auto workerBody = [&]()
     {
-        VstPresetContainer container;
-        std::string error;
-        if (!parseVstPresetContainer(file.sourcePath, container, error))
+        for (;;)
         {
-            addError(diagnostics, error);
-            continue;
-        }
+            const auto index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+            if (index >= totalFiles)
+                break;
 
-        auto metadata = extractMetadataFields(container.infoXml, error);
-        if (!error.empty())
+            const auto& file = scan.files[index];
+            VstPresetContainer container;
+            std::string error;
+            if (!parseVstPresetContainer(file.sourcePath, container, error))
+            {
+                fileErrors[index] = std::move(error);
+            }
+            else
+            {
+                auto metadata = extractMetadataFields(container.infoXml, error);
+                if (!error.empty())
+                    fileErrors[index] = error + " File: " + file.sourcePath.string();
+                else
+                    records[index] = {file.relativePathText, genericPathString(file.relativePath.stem()), std::move(metadata)};
+            }
+
+            completedCount.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (std::size_t w = 0; w < workerCount; ++w)
+        workers.emplace_back(workerBody);
+
+    auto nextProgressLog = std::chrono::steady_clock::now() + kMetadataProgressLogInterval;
+    while (completedCount.load(std::memory_order_relaxed) < totalFiles)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextProgressLog)
         {
-            addError(diagnostics, error + " File: " + file.sourcePath.string());
-            continue;
+            const auto done = completedCount.load(std::memory_order_relaxed);
+            const auto percent = totalFiles == 0 ? 100 : static_cast<int>((done * 100) / totalFiles);
+            log::info("Reading preset metadata: {}/{} ({}%)...", done, totalFiles, percent);
+            nextProgressLog = now + kMetadataProgressLogInterval;
         }
-
-        records.push_back({file.relativePathText, genericPathString(file.relativePath.stem()), std::move(metadata)});
     }
+
+    for (auto& worker : workers)
+        worker.join();
+
+    for (auto& fileError : fileErrors)
+        if (!fileError.empty())
+            addError(diagnostics, fileError);
 
     if (!diagnostics.empty())
         return 1;
 
+    log::info("Writing metadata CSV for {} preset(s) to {}...", records.size(), options.metadataCsv.string());
     std::string error;
     if (!writeTextFileAtomically(options.metadataCsv, writeVstPresetMetadataCsv(records), options.overwrite, error))
     {
@@ -1156,6 +1255,8 @@ int runExportCommand(const VstPresetMetadataOptions& options, std::vector<CliDia
 
 int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiagnostic>& diagnostics)
 {
+    log::info("Starting halionbridge VSTPreset metadata apply {}...", getBuildInfo().versionString);
+
     if (!options.outputDirectory)
     {
         addError(diagnostics, "vstpreset-metadata apply requires --output-directory.");
@@ -1182,6 +1283,8 @@ int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiag
     if (!diagnostics.empty())
         return 1;
 
+    log::info("Found {} .vstpreset file(s). Reading and validating metadata CSV {}...", scan.files.size(), options.metadataCsv.string());
+
     std::string csvText;
     std::string error;
     if (!readTextFile(options.metadataCsv, csvText, error))
@@ -1197,9 +1300,12 @@ int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiag
     if (!diagnostics.empty())
         return 1;
 
-    std::map<std::string, VstPresetMetadataRecord> recordsByPath;
-    std::map<std::string, std::filesystem::path> outputRelativePathsByInput;
-    std::set<std::string> seenOutputRelativePaths;
+    std::unordered_map<std::string, VstPresetMetadataRecord> recordsByPath;
+    recordsByPath.reserve(records.size());
+    std::unordered_map<std::string, std::filesystem::path> outputRelativePathsByInput;
+    outputRelativePathsByInput.reserve(records.size());
+    std::unordered_set<std::string> seenOutputRelativePaths;
+    seenOutputRelativePaths.reserve(records.size());
     for (auto& record : records)
     {
         std::string pathError;
@@ -1234,7 +1340,8 @@ int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiag
             addError(diagnostics, "Metadata CSV contains duplicate filename_path after case normalization: " + normalized);
     }
 
-    std::set<std::string> scannedKeys;
+    std::unordered_set<std::string> scannedKeys;
+    scannedKeys.reserve(scan.files.size());
     for (const auto& file : scan.files)
     {
         const auto key = toLowerAscii(file.relativePathText);
@@ -1250,19 +1357,85 @@ int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiag
     if (!diagnostics.empty())
         return 1;
 
-    for (const auto& file : scan.files)
+    const auto totalFiles = scan.files.size();
+    log::info("Validated {} CSV row(s) against {} preset(s). Preparing output directories...", recordsByPath.size(), totalFiles);
+
+    std::vector<std::filesystem::path> destinations(totalFiles);
+    std::vector<const VstPresetMetadataRecord*> matchedRecords(totalFiles, nullptr);
+    std::unordered_set<std::string> createdParentDirs;
+    for (std::size_t i = 0; i < totalFiles; ++i)
     {
-        const auto key = toLowerAscii(file.relativePathText);
-        const auto& record = recordsByPath.at(key);
-        const auto destination = *options.outputDirectory / outputRelativePathsByInput.at(key);
-        if (!rewritePresetMetadata(file.sourcePath, destination, record.metadata, error))
-            addError(diagnostics, error);
+        const auto key = toLowerAscii(scan.files[i].relativePathText);
+        matchedRecords[i] = &recordsByPath.at(key);
+        destinations[i] = *options.outputDirectory / outputRelativePathsByInput.at(key);
+
+        const auto parent = destinations[i].parent_path();
+        if (!parent.empty() && createdParentDirs.insert(toLowerAscii(genericPathString(parent))).second)
+        {
+            std::error_code dirError;
+            std::filesystem::create_directories(toFilesystemAccessPath(parent), dirError);
+            if (dirError)
+            {
+                addError(diagnostics, "Could not create output directory " + parent.string() + ": " + dirError.message());
+                return 1;
+            }
+        }
     }
+
+    log::info("Applying metadata to {} .vstpreset file(s)...", totalFiles);
+
+    std::vector<std::string> fileErrors(totalFiles);
+    std::atomic<std::size_t> nextIndex{0};
+    std::atomic<std::size_t> completedCount{0};
+
+    const auto workerCount = metadataWorkerCount(totalFiles);
+    auto workerBody = [&]()
+    {
+        for (;;)
+        {
+            const auto index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+            if (index >= totalFiles)
+                break;
+
+            std::string fileError;
+            if (!rewritePresetMetadata(scan.files[index].sourcePath, destinations[index], matchedRecords[index]->metadata, fileError,
+                                       false))
+                fileErrors[index] = std::move(fileError);
+
+            completedCount.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (std::size_t w = 0; w < workerCount; ++w)
+        workers.emplace_back(workerBody);
+
+    auto nextProgressLog = std::chrono::steady_clock::now() + kMetadataProgressLogInterval;
+    while (completedCount.load(std::memory_order_relaxed) < totalFiles)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextProgressLog)
+        {
+            const auto done = completedCount.load(std::memory_order_relaxed);
+            const auto percent = totalFiles == 0 ? 100 : static_cast<int>((done * 100) / totalFiles);
+            log::info("Applying metadata: {}/{} ({}%)...", done, totalFiles, percent);
+            nextProgressLog = now + kMetadataProgressLogInterval;
+        }
+    }
+
+    for (auto& worker : workers)
+        worker.join();
+
+    for (auto& fileError : fileErrors)
+        if (!fileError.empty())
+            addError(diagnostics, fileError);
 
     if (!diagnostics.empty())
         return 1;
 
-    addInfo(diagnostics, "Applied metadata to " + std::to_string(scan.files.size()) + " .vstpreset file(s) under " +
+    addInfo(diagnostics, "Applied metadata to " + std::to_string(totalFiles) + " .vstpreset file(s) under " +
                              pathStringUtf8(*options.outputDirectory) + ".");
     return 0;
 }

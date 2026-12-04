@@ -834,19 +834,28 @@ int main(int argc, char* argv[])
             return 1;
         }
 
-        const auto runResult = halionbridge::detail::runVstPresetMetadataCommand(*parseResult.options);
-        if (runResult.exitCode != 0)
-        {
-            writeVersionHeader(std::cerr);
-            std::cerr << "\n";
-            writeCliDiagnostics(std::cerr, runResult.diagnostics);
-            return runResult.exitCode;
-        }
-
         writeVersionHeader(std::cout);
         std::cout << "\n";
-        writeCliDiagnostics(std::cout, runResult.diagnostics);
-        return 0;
+        halionbridge::log::configureFromEnvironment();
+
+        const auto runResult = halionbridge::detail::runVstPresetMetadataCommand(*parseResult.options);
+        for (const auto& diagnostic : runResult.diagnostics)
+        {
+            switch (diagnostic.level)
+            {
+            case halionbridge::detail::CliDiagnosticLevel::info:
+                halionbridge::log::info("{}", diagnostic.message);
+                break;
+            case halionbridge::detail::CliDiagnosticLevel::warning:
+                halionbridge::log::warn("{}", diagnostic.message);
+                break;
+            case halionbridge::detail::CliDiagnosticLevel::error:
+                halionbridge::log::error("{}", diagnostic.message);
+                break;
+            }
+        }
+        halionbridge::log::flush();
+        return runResult.exitCode;
     }
 
 #if HALIONBRIDGE_ENABLE_CONVERTERS
