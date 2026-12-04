@@ -266,6 +266,7 @@ PresetScanResult scanVstPresetFiles(const std::filesystem::path& inputDirectory,
         return result;
     }
 
+    const auto normalizedRoot = normalizeLexicalRoot(inputDirectory);
     std::set<std::string> seenRelativePaths;
     const auto addFile = [&](const std::filesystem::directory_entry& entry)
     {
@@ -273,9 +274,8 @@ PresetScanResult scanVstPresetFiles(const std::filesystem::path& inputDirectory,
         if (!entry.is_regular_file(fileEc) || !hasVstPresetExtension(entry.path()))
             return;
 
-        std::error_code relativeEc;
-        auto relative = std::filesystem::relative(entry.path(), inputDirectory, relativeEc);
-        if (relativeEc || !isSafeRelativePath(relative))
+        auto relative = entry.path().lexically_relative(normalizedRoot).lexically_normal();
+        if (!isSafeRelativePath(relative))
         {
             result.errors.push_back("Could not derive a safe relative path for " + entry.path().string());
             return;
@@ -294,14 +294,14 @@ PresetScanResult scanVstPresetFiles(const std::filesystem::path& inputDirectory,
 
     if (recursive)
     {
-        for (std::filesystem::recursive_directory_iterator it(inputDirectory, std::filesystem::directory_options::skip_permission_denied,
+        for (std::filesystem::recursive_directory_iterator it(normalizedRoot, std::filesystem::directory_options::skip_permission_denied,
                                                               ec);
              !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
             addFile(*it);
     }
     else
     {
-        for (std::filesystem::directory_iterator it(inputDirectory, std::filesystem::directory_options::skip_permission_denied, ec);
+        for (std::filesystem::directory_iterator it(normalizedRoot, std::filesystem::directory_options::skip_permission_denied, ec);
              !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
             addFile(*it);
     }

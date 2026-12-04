@@ -184,6 +184,7 @@ VstPresetInspectionCollectionResult collectVstPresetsForInspection(const std::fi
         return result;
     }
 
+    const auto normalizedRoot = normalizeLexicalRoot(inputPath);
     const auto considerEntry = [&](const std::filesystem::directory_entry& entry)
     {
         auto entryError = std::error_code{};
@@ -192,27 +193,21 @@ VstPresetInspectionCollectionResult collectVstPresetsForInspection(const std::fi
             !hasVstPresetExtension(entry.path()))
             return;
 
-        auto relativeError = std::error_code{};
-        const auto relative = std::filesystem::relative(entry.path(), inputPath, relativeError);
-        if (relativeError)
-        {
-            result.errors.push_back("Could not derive a relative path for " + entry.path().string() + ": " + relativeError.message());
-            return;
-        }
+        const auto relative = entry.path().lexically_relative(normalizedRoot).lexically_normal();
         addInspectionFile(result, seen, entry.path(), relative);
     };
 
     if (recursive)
     {
         for (auto iterator = std::filesystem::recursive_directory_iterator(
-                 inputPath, std::filesystem::directory_options::skip_permission_denied, error);
+                 normalizedRoot, std::filesystem::directory_options::skip_permission_denied, error);
              !error && iterator != std::filesystem::recursive_directory_iterator(); iterator.increment(error))
             considerEntry(*iterator);
     }
     else
     {
         for (auto iterator =
-                 std::filesystem::directory_iterator(inputPath, std::filesystem::directory_options::skip_permission_denied, error);
+                 std::filesystem::directory_iterator(normalizedRoot, std::filesystem::directory_options::skip_permission_denied, error);
              !error && iterator != std::filesystem::directory_iterator(); iterator.increment(error))
             considerEntry(*iterator);
     }

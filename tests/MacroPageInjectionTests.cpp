@@ -135,6 +135,11 @@ class MacroPageInjectionTests final : public juce::UnitTest
             if (recursive.files.size() == 3)
                 expectEquals(recursive.files[1].relativePath.generic_string(), std::string("nested/Beta.vstpreset"));
 
+            const auto trailingSlashPath = std::filesystem::path(halionbridge::detail::toStdPath(root).string() + "/");
+            const auto trailingSlash = halionbridge::detail::collectMacroPageInjectionFiles(trailingSlashPath, true);
+            expect(trailingSlash.errors.empty());
+            expectEquals(static_cast<int>(trailingSlash.files.size()), 3);
+
             const auto stopped =
                 halionbridge::detail::collectMacroPageInjectionFiles(halionbridge::detail::toStdPath(root), true, {}, [] { return true; });
             expect(stopped.stopped);

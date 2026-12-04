@@ -3766,7 +3766,23 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
     const auto preflightResult = runDetailed(runtimeOptions);
     if (preflightResult != RunResult::success)
     {
-        log::error("Macro donor preflight failed in HALion.");
+        auto preflightReceiptText = std::string{};
+        auto preflightReceiptError = std::string{};
+        auto loggedPreflightReason = false;
+        if (detail::readMacroPageInjectionReceiptFile(receiptPath, preflightReceiptText, preflightReceiptError) &&
+            !preflightReceiptText.empty())
+        {
+            constexpr auto preflightIndex = std::array<std::size_t, 1>{0};
+            const auto preflightReceipt = detail::parseMacroPageInjectionReceipt(preflightReceiptText, preflight.token, preflightIndex);
+            for (const auto& [index, message] : preflightReceipt.reportedFailures)
+            {
+                (void)index;
+                log::error("Macro donor preflight failed in HALion: {}", message);
+                loggedPreflightReason = true;
+            }
+        }
+        if (!loggedPreflightReason)
+            log::error("Macro donor preflight failed in HALion.");
         return finishWithFailure(isInfrastructureChunkFailure(preflightResult) ? preflightResult : RunResult::macroPageInjectionFailed);
     }
 

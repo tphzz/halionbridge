@@ -269,24 +269,17 @@ MacroPageInjectionCollectionResult collectMacroPageInjectionFiles(const std::fil
         return result;
     }
 
+    const auto normalizedRoot = normalizeLexicalRoot(inputDirectory);
     constexpr auto kProgressInterval = std::chrono::seconds{2};
     auto nextProgress = std::chrono::steady_clock::now() + kProgressInterval;
     auto seen = std::set<std::string>{};
-    const auto addEntry = [&](const std::filesystem::directory_entry& entry)
+    const auto addEntry = [&](const std::filesystem::directory_entry& entry, const std::filesystem::file_status status)
     {
-        auto statusError = std::error_code{};
-        const auto status = entry.symlink_status(statusError);
-        if (statusError)
-        {
-            result.errors.push_back("Could not inspect input entry " + entry.path().string() + ": " + statusError.message());
-            return;
-        }
         if (std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status) || !hasVstPresetExtension(entry.path()))
             return;
 
-        auto relativeError = std::error_code{};
-        auto relativePath = std::filesystem::relative(entry.path(), inputDirectory, relativeError);
-        if (relativeError || !isSafeRelativePath(relativePath))
+        auto relativePath = entry.path().lexically_relative(normalizedRoot).lexically_normal();
+        if (!isSafeRelativePath(relativePath))
         {
             result.errors.push_back("Could not derive a safe relative path for " + entry.path().string());
             return;
@@ -312,7 +305,7 @@ MacroPageInjectionCollectionResult collectMacroPageInjectionFiles(const std::fil
 
     if (recursive)
     {
-        for (auto iterator = std::filesystem::recursive_directory_iterator(inputDirectory, std::filesystem::directory_options::none, error);
+        for (auto iterator = std::filesystem::recursive_directory_iterator(normalizedRoot, std::filesystem::directory_options::none, error);
              !error && iterator != std::filesystem::recursive_directory_iterator(); iterator.increment(error))
         {
             if (shouldStop && shouldStop())
@@ -322,14 +315,24 @@ MacroPageInjectionCollectionResult collectMacroPageInjectionFiles(const std::fil
             }
             auto statusError = std::error_code{};
             const auto status = iterator->symlink_status(statusError);
-            if (!statusError && std::filesystem::is_symlink(status) && iterator->is_directory(statusError))
-                iterator.disable_recursion_pending();
-            addEntry(*iterator);
+            if (statusError)
+            {
+                result.errors.push_back("Could not inspect input entry " + iterator->path().string() + ": " + statusError.message());
+                continue;
+            }
+            if (std::filesystem::is_symlink(status))
+            {
+                auto targetError = std::error_code{};
+                if (iterator->is_directory(targetError))
+                    iterator.disable_recursion_pending();
+                continue;
+            }
+            addEntry(*iterator, status);
         }
     }
     else
     {
-        for (auto iterator = std::filesystem::directory_iterator(inputDirectory, std::filesystem::directory_options::none, error);
+        for (auto iterator = std::filesystem::directory_iterator(normalizedRoot, std::filesystem::directory_options::none, error);
              !error && iterator != std::filesystem::directory_iterator(); iterator.increment(error))
         {
             if (shouldStop && shouldStop())
@@ -337,7 +340,14 @@ MacroPageInjectionCollectionResult collectMacroPageInjectionFiles(const std::fil
                 result.stopped = true;
                 return result;
             }
-            addEntry(*iterator);
+            auto statusError = std::error_code{};
+            const auto status = iterator->symlink_status(statusError);
+            if (statusError)
+            {
+                result.errors.push_back("Could not inspect input entry " + iterator->path().string() + ": " + statusError.message());
+                continue;
+            }
+            addEntry(*iterator, status);
         }
     }
 
@@ -463,8 +473,9 @@ std::filesystem::path getDefaultMacroPageResumeStateRoot()
 MacroPageInjectionTempPaths makeMacroPageInjectionTempPaths(const std::optional<std::filesystem::path>& tempRootOverride)
 {
     const auto base = tempRootOverride ? *tempRootOverride : toStdPath(juce::File::getSpecialLocation(juce::File::tempDirectory));
-    const auto root = (base / ("halionbridge-macro-page-" + juce::Uuid().toString().toStdString())).lexically_normal();
-    return {root, root / "runtime", root / "presets"};
+    const auto token = juce::Uuid().toString().substring(0, 12).toStdString();
+    const auto root = (base / ("hb-mp-" + token)).lexically_normal();
+    return {root, root / "rt", root / "presets"};
 }
 
 MacroPageInjectionResumePaths makeMacroPageInjectionResumePaths(const std::filesystem::path& canonicalOutputDirectory,

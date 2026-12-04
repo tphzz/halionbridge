@@ -323,7 +323,7 @@ void writeInjectMacroPageHelp(std::ostream& output, const bool includeHeader = t
            << "Required options:\n"
            << "  --input-directory <dir>  Directory containing source Program .vstpreset files.\n"
            << "  --output-directory <dir> Destination directory. Created if missing; colliding presets require --overwrite or --resume.\n"
-           << "  --donor-preset <file>    Program .vstpreset carrying the target macro page.\n"
+           << "  --donor-preset <file>    Program .vstpreset (not a Layer preset) carrying the target macro page on its Program root.\n"
            << "\n"
            << "Injection options:\n"
            << "  --recursive              Include subdirectories and preserve their relative paths.\n"

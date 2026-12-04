@@ -43,6 +43,14 @@ std::filesystem::path toFilesystemAccessPath(const std::filesystem::path& path)
 #endif
 }
 
+std::filesystem::path normalizeLexicalRoot(const std::filesystem::path& path)
+{
+    auto normalized = path.lexically_normal();
+    while (normalized.filename().empty() && normalized.has_parent_path() && normalized != normalized.root_path())
+        normalized = normalized.parent_path();
+    return normalized;
+}
+
 std::filesystem::path toStdPath(const juce::File& file)
 {
 #if JUCE_WINDOWS

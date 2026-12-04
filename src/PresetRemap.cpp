@@ -189,9 +189,10 @@ PresetRemapCollectionResult collectPresetRemapFiles(const std::filesystem::path&
         return result;
     }
 
+    const auto normalizedRoot = normalizeLexicalRoot(inputDirectory);
     std::set<std::string> seenRelativePaths;
 
-    for (std::filesystem::recursive_directory_iterator it(inputDirectory, std::filesystem::directory_options::skip_permission_denied, ec);
+    for (std::filesystem::recursive_directory_iterator it(normalizedRoot, std::filesystem::directory_options::skip_permission_denied, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
     {
         if (ec)
@@ -202,11 +203,10 @@ PresetRemapCollectionResult collectPresetRemapFiles(const std::filesystem::path&
         if (!entry.is_regular_file(fileEc) || !hasVstPresetExtension(entry.path()))
             continue;
 
-        auto relative = std::filesystem::relative(entry.path(), inputDirectory, ec);
-        if (ec || !isSafeRelativePath(relative))
+        auto relative = entry.path().lexically_relative(normalizedRoot).lexically_normal();
+        if (!isSafeRelativePath(relative))
         {
             result.errors.push_back("Could not derive a safe relative path for " + entry.path().string());
-            ec.clear();
             continue;
         }
 
