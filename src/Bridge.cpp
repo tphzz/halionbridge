@@ -33,6 +33,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <span>
 #include <unordered_set>
@@ -1100,11 +1101,11 @@ AppOptions toRuntimeOptions(const VstPresetInspectionOptions& options)
     return runtimeOptions;
 }
 
-AppOptions toRuntimeOptions(const VstPresetMacroPageInjectionOptions& options, const detail::MacroPageInjectionWorkPaths& paths)
+AppOptions toRuntimeOptions(const VstPresetMacroPageInjectionOptions& options, const detail::MacroPageInjectionTempPaths& tempPaths)
 {
     AppOptions runtimeOptions;
-    runtimeOptions.buildDirectory = paths.runtime;
-    runtimeOptions.outputDirectory = paths.presets;
+    runtimeOptions.buildDirectory = tempPaths.runtime;
+    runtimeOptions.outputDirectory = tempPaths.presets;
     runtimeOptions.pluginPathOverride = options.pluginPathOverride;
     runtimeOptions.executableFile = options.executableFile;
     runtimeOptions.timeoutSeconds = options.timeoutSeconds;
@@ -1179,35 +1180,92 @@ std::optional<std::filesystem::path> canonicalExistingPath(const std::filesystem
     return result;
 }
 
-std::optional<std::filesystem::path> canonicalOutputPath(const std::filesystem::path& path, std::string& error)
+std::optional<std::filesystem::path> canonicalOutputDirectoryPath(const std::filesystem::path& path, std::string& error)
 {
     auto filesystemError = std::error_code{};
     auto absolute = std::filesystem::absolute(path, filesystemError).lexically_normal();
-    if (filesystemError || absolute.filename().empty())
+    if (filesystemError || absolute.empty() || absolute.filename().empty())
     {
         error = "Could not resolve macro-page output directory: " + path.string();
         return std::nullopt;
     }
-    const auto parent = canonicalExistingPath(absolute.parent_path(), true, "Macro-page output parent", error);
-    if (!parent)
+
+    auto trailing = std::vector<std::filesystem::path>{};
+    auto probe = absolute;
+    while (true)
+    {
+        filesystemError.clear();
+        const auto status = std::filesystem::symlink_status(probe, filesystemError);
+        const auto missing = status.type() == std::filesystem::file_type::not_found ||
+                             filesystemError == std::make_error_code(std::errc::no_such_file_or_directory);
+        if (!missing)
+        {
+            if (filesystemError || std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status))
+            {
+                error = "Macro-page output path must be a non-symlink directory (or a new path below one): " + probe.string();
+                return std::nullopt;
+            }
+            break;
+        }
+        const auto parent = probe.parent_path();
+        if (parent.empty() || parent == probe)
+        {
+            error = "Could not find an existing parent directory for macro-page output: " + path.string();
+            return std::nullopt;
+        }
+        trailing.push_back(probe.filename());
+        probe = parent;
+    }
+
+    auto resolved = std::filesystem::canonical(probe, filesystemError);
+    if (filesystemError)
+    {
+        error = "Could not resolve macro-page output directory " + path.string() + ": " + filesystemError.message();
         return std::nullopt;
-    return (*parent / absolute.filename()).lexically_normal();
+    }
+    for (auto it = trailing.rbegin(); it != trailing.rend(); ++it)
+        resolved /= *it;
+    return resolved.lexically_normal();
 }
 
-bool validateVstPresetFile(const std::filesystem::path& path, std::string& error)
+bool ensureOutputDirectoryExists(const std::filesystem::path& outputDirectory, std::string& error)
 {
-    error.clear();
-    auto data = juce::MemoryBlock{};
-    const auto file = detail::toJuceFile(detail::toFilesystemAccessPath(path));
-    if (!file.loadFileAsData(data))
+    auto trailing = std::vector<std::filesystem::path>{};
+    auto probe = outputDirectory.lexically_normal();
+    while (true)
     {
-        error = "Could not read VSTPreset file: " + path.string();
-        return false;
+        auto filesystemError = std::error_code{};
+        const auto status = std::filesystem::symlink_status(detail::toFilesystemAccessPath(probe), filesystemError);
+        const auto missing = status.type() == std::filesystem::file_type::not_found ||
+                             filesystemError == std::make_error_code(std::errc::no_such_file_or_directory);
+        if (!missing)
+        {
+            if (filesystemError || std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status))
+            {
+                error = "Macro-page output path is not a usable non-symlink directory: " + probe.string();
+                return false;
+            }
+            break;
+        }
+        const auto parent = probe.parent_path();
+        if (parent.empty() || parent == probe)
+        {
+            error = "Could not create macro-page output directory: " + outputDirectory.string();
+            return false;
+        }
+        trailing.push_back(probe.filename());
+        probe = parent;
     }
-    if (!inspectVstPresetContainerData(data))
+
+    for (auto it = trailing.rbegin(); it != trailing.rend(); ++it)
     {
-        error = "File is not a valid VST3 preset container: " + path.string();
-        return false;
+        probe /= *it;
+        auto filesystemError = std::error_code{};
+        if (!std::filesystem::create_directory(detail::toFilesystemAccessPath(probe), filesystemError) || filesystemError)
+        {
+            error = "Could not create macro-page output directory " + probe.string() + ": " + filesystemError.message();
+            return false;
+        }
     }
     return true;
 }
@@ -1215,7 +1273,7 @@ bool validateVstPresetFile(const std::filesystem::path& path, std::string& error
 bool requireNonSymlinkDirectory(const std::filesystem::path& path, const std::string_view description, std::string& error)
 {
     auto filesystemError = std::error_code{};
-    const auto status = std::filesystem::symlink_status(path, filesystemError);
+    const auto status = std::filesystem::symlink_status(detail::toFilesystemAccessPath(path), filesystemError);
     if (filesystemError || std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status))
     {
         error = std::string(description) + " is missing, not a directory, or symlinked: " + path.string();
@@ -1226,7 +1284,7 @@ bool requireNonSymlinkDirectory(const std::filesystem::path& path, const std::st
 
 bool ensureSafeRelativeDirectory(const std::filesystem::path& root, const std::filesystem::path& relative, std::string& error)
 {
-    if (!requireNonSymlinkDirectory(root, "Macro-page staging root", error))
+    if (!requireNonSymlinkDirectory(root, "Macro-page directory root", error))
         return false;
 
     auto current = root;
@@ -1234,24 +1292,25 @@ bool ensureSafeRelativeDirectory(const std::filesystem::path& root, const std::f
     {
         if (component.empty() || component == "." || component == "..")
         {
-            error = "Refusing unsafe macro-page staging directory: " + relative.string();
+            error = "Refusing unsafe macro-page relative directory: " + relative.string();
             return false;
         }
         current /= component;
+        const auto filesystemCurrent = detail::toFilesystemAccessPath(current);
         auto filesystemError = std::error_code{};
-        if (!pathExistsNoFollow(current, filesystemError))
+        if (!pathExistsNoFollow(filesystemCurrent, filesystemError))
         {
-            if (filesystemError || !std::filesystem::create_directory(current, filesystemError) || filesystemError)
+            if (filesystemError || !std::filesystem::create_directory(filesystemCurrent, filesystemError) || filesystemError)
             {
-                error = "Could not create macro-page staging directory " + current.string() + ": " + filesystemError.message();
+                error = "Could not create macro-page directory " + current.string() + ": " + filesystemError.message();
                 return false;
             }
             continue;
         }
-        const auto status = std::filesystem::symlink_status(current, filesystemError);
+        const auto status = std::filesystem::symlink_status(filesystemCurrent, filesystemError);
         if (filesystemError || std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status))
         {
-            error = "Macro-page staging path is not a usable directory: " + current.string();
+            error = "Macro-page path is not a usable directory: " + current.string();
             return false;
         }
     }
@@ -1280,16 +1339,36 @@ bool removeRegularFileIfPresent(const std::filesystem::path& path, const std::st
     return true;
 }
 
-bool writeMacroPageRuntime(const detail::MacroPageInjectionRuntimeConfig& config, const detail::MacroPageInjectionWorkPaths& paths,
+bool writeMacroPageRuntime(const detail::MacroPageInjectionRuntimeConfig& config, const detail::MacroPageInjectionTempPaths& tempPaths,
                            std::string& error)
 {
     constexpr auto buildFile = "return { \"macro_page_job.lua\" }\n";
-    return detail::writeMacroPageInjectionRuntimeFile(paths.runtime / kBuildFileName, buildFile, error) &&
-           detail::writeMacroPageInjectionRuntimeFile(paths.runtime / kMacroPageInjectionJobFileName,
+    return detail::writeMacroPageInjectionRuntimeFile(tempPaths.runtime / kBuildFileName, buildFile, error) &&
+           detail::writeMacroPageInjectionRuntimeFile(tempPaths.runtime / kMacroPageInjectionJobFileName,
                                                       detail::createMacroPageInjectionRuntimeModuleText(config), error) &&
-           detail::writeMacroPageInjectionRuntimeFile(paths.runtime / kMacroPageInjectionHelperFileName,
+           detail::writeMacroPageInjectionRuntimeFile(tempPaths.runtime / kMacroPageInjectionHelperFileName,
                                                       getEmbeddedMacroPageInjectionModuleText(), error);
 }
+
+class ScopedMacroPageTempDirectory
+{
+  public:
+    explicit ScopedMacroPageTempDirectory(std::filesystem::path directoryIn)
+        : directory(std::move(directoryIn)), expectedParent(directory.lexically_normal().parent_path())
+    {
+    }
+
+    ~ScopedMacroPageTempDirectory()
+    {
+        auto error = std::string{};
+        if (!detail::cleanupMacroPageDirectory(directory, expectedParent, error))
+            log::warn("Could not clean temporary macro-page workspace {}: {}", directory.string(), error);
+    }
+
+  private:
+    std::filesystem::path directory;
+    std::filesystem::path expectedParent;
+};
 
 class ScopedMacroPageReceiptFile
 {
@@ -3232,6 +3311,11 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         log::error("Macro-page injection requires input, output, and donor paths, a positive chunk size, and a non-negative timeout.");
         return RunResult::invalidOptions;
     }
+    if (originalOptions.resume && originalOptions.overwrite)
+    {
+        log::error("--resume and --overwrite cannot be combined.");
+        return RunResult::invalidOptions;
+    }
 
     auto error = std::string{};
     const auto inputDirectory = canonicalExistingPath(originalOptions.inputDirectory, true, "Macro-page input directory", error);
@@ -3246,29 +3330,81 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         log::error("{}", error.empty() ? "Macro-page donor path is invalid." : error);
         return RunResult::invalidOptions;
     }
-    const auto outputDirectory = canonicalOutputPath(originalOptions.outputDirectory, error);
+    const auto outputDirectory = canonicalOutputDirectoryPath(originalOptions.outputDirectory, error);
     if (!outputDirectory)
     {
         log::error("{}", error);
         return RunResult::invalidOptions;
     }
-
-    auto filesystemError = std::error_code{};
-    if (pathExistsNoFollow(*outputDirectory, filesystemError) || filesystemError)
+    if (pathIsSameOrDescendant(*outputDirectory, *inputDirectory) || pathIsSameOrDescendant(*inputDirectory, *outputDirectory))
     {
-        log::error("Macro-page output directory must not already exist: {}", outputDirectory->string());
+        log::error("Macro-page input and output directories must not overlap.");
         return RunResult::invalidOptions;
     }
 
-    const auto paths = detail::makeMacroPageInjectionWorkPaths(*outputDirectory);
-    if (pathIsSameOrDescendant(*outputDirectory, *inputDirectory) || pathIsSameOrDescendant(*inputDirectory, *outputDirectory) ||
-        pathIsSameOrDescendant(paths.root, *inputDirectory) || pathIsSameOrDescendant(*inputDirectory, paths.root))
+    const auto donorHash = detail::validateAndHashMacroPagePresetFile(*donorPreset, error);
+    if (!donorHash)
     {
-        log::error("Macro-page input, output, and deterministic work directories must not overlap.");
+        log::error("{}", error);
         return RunResult::invalidOptions;
     }
 
-    auto collection = detail::collectMacroPageInjectionFiles(*inputDirectory, originalOptions.recursive);
+    const auto resumePaths = detail::makeMacroPageInjectionResumePaths(*outputDirectory);
+    auto previousManifest = detail::MacroPageInjectionManifest{};
+    auto completed = detail::MacroPageInjectionCompletionReadResult{};
+    if (originalOptions.resume)
+    {
+        auto filesystemError = std::error_code{};
+        if (!pathExistsNoFollow(resumePaths.root, filesystemError) || filesystemError)
+        {
+            if (filesystemError)
+            {
+                log::error("Could not inspect macro-page resume session {}: {}", resumePaths.root.string(), filesystemError.message());
+            }
+            else
+            {
+                auto legacyError = std::error_code{};
+                const auto legacyWorkDir = detail::makeLegacyMacroPageWorkDirectoryPath(*outputDirectory);
+                if (pathExistsNoFollow(legacyWorkDir, legacyError) && !legacyError)
+                {
+                    log::error(
+                        "Found a legacy macro-page work directory at {} from an earlier halionbridge version that cannot be resumed. "
+                        "Remove it and start a fresh run without --resume.",
+                        legacyWorkDir.string());
+                }
+                else
+                {
+                    log::error("No resumable macro-page session exists for {}.", outputDirectory->string());
+                }
+            }
+            return RunResult::invalidOptions;
+        }
+        if (!requireNonSymlinkDirectory(resumePaths.root, "Macro-page resume session directory", error) ||
+            !detail::readMacroPageInjectionManifest(resumePaths.manifest, previousManifest, error) ||
+            !detail::macroPageInjectionManifestHeaderMatches(previousManifest, *inputDirectory, *outputDirectory, *donorPreset, *donorHash,
+                                                             originalOptions.recursive, error))
+        {
+            log::error("Cannot resume macro-page injection: {}", error);
+            return RunResult::invalidOptions;
+        }
+        completed = detail::readMacroPageInjectionCompletions(resumePaths.completionJournal, previousManifest.files.size());
+        if (!completed.errors.empty())
+        {
+            for (const auto& message : completed.errors)
+                log::error("{}", message);
+            return RunResult::invalidOptions;
+        }
+    }
+
+    log::info("Scanning input directory {} ({})...", inputDirectory->string(), originalOptions.recursive ? "recursive" : "top-level");
+    auto collection = detail::collectMacroPageInjectionFiles(
+        *inputDirectory, originalOptions.recursive, [](const std::size_t foundCount)
+        { log::info("Scanning input directory: {} .vstpreset file(s) found so far...", foundCount); }, [] { return isStopRequested(); });
+    if (collection.stopped)
+    {
+        log::warn("Macro-page injection stopped by user request during input scan.");
+        return RunResult::stopped;
+    }
     if (!collection.errors.empty())
     {
         for (const auto& message : collection.errors)
@@ -3276,87 +3412,285 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         return RunResult::invalidOptions;
     }
 
-    if (!validateVstPresetFile(*donorPreset, error))
-    {
-        log::error("{}", error);
-        return RunResult::invalidOptions;
-    }
-    const auto donorHash = detail::sha256MacroPageInjectionFile(*donorPreset, error);
-    if (!donorHash)
-    {
-        log::error("{}", error);
-        return RunResult::invalidOptions;
-    }
-
-    auto manifest =
-        detail::MacroPageInjectionManifest{*inputDirectory, *outputDirectory, *donorPreset, *donorHash, originalOptions.recursive, {}};
-    manifest.files.reserve(collection.files.size());
     for (const auto& file : collection.files)
     {
-        const auto canonicalSource = canonicalExistingPath(file.sourcePath, false, "Macro-page source preset", error);
-        if (!canonicalSource ||
-            (pathIsSameOrDescendant(*canonicalSource, *donorPreset) && pathIsSameOrDescendant(*donorPreset, *canonicalSource)))
+        const auto normalizedSource = (*inputDirectory / file.relativePath).lexically_normal();
+        if (pathIsSameOrDescendant(normalizedSource, *donorPreset) && pathIsSameOrDescendant(*donorPreset, normalizedSource))
         {
-            log::error("{}", canonicalSource ? "The macro-page donor must not also be an input preset." : error);
+            log::error("The macro-page donor must not also be an input preset.");
             return RunResult::invalidOptions;
         }
-        if (!validateVstPresetFile(*canonicalSource, error))
-        {
-            log::error("{}", error);
-            return RunResult::invalidOptions;
-        }
-        const auto hash = detail::sha256MacroPageInjectionFile(*canonicalSource, error);
-        if (!hash)
-        {
-            log::error("{}", error);
-            return RunResult::invalidOptions;
-        }
-        manifest.files.push_back({file.relativePath, *hash});
-    }
-
-    const auto workExists = pathExistsNoFollow(paths.root, filesystemError);
-    if (filesystemError || (originalOptions.resume && !workExists) || (!originalOptions.resume && workExists))
-    {
-        if (filesystemError)
-            log::error("Could not inspect macro-page work directory {}: {}", paths.root.string(), filesystemError.message());
-        else if (originalOptions.resume)
-            log::error("No resumable macro-page work directory exists at {}.", paths.root.string());
-        else
-            log::error("Macro-page work directory already exists at {}. Use --resume only for the matching interrupted run.",
-                       paths.root.string());
-        return RunResult::invalidOptions;
     }
 
     if (originalOptions.resume)
     {
-        if (!requireNonSymlinkDirectory(paths.root, "Macro-page work root", error) ||
-            !requireNonSymlinkDirectory(paths.runtime, "Macro-page runtime directory", error) ||
-            !requireNonSymlinkDirectory(paths.presets, "Macro-page staging directory", error))
-        {
-            log::error("{}", error);
-            return RunResult::invalidOptions;
-        }
-        auto previousManifest = detail::MacroPageInjectionManifest{};
-        if (!detail::readMacroPageInjectionManifest(paths.manifest, previousManifest, error) ||
-            !detail::macroPageInjectionManifestsMatch(manifest, previousManifest, error))
+        if (!detail::macroPageInjectionManifestFileListMatches(previousManifest, collection.files, error))
         {
             log::error("Cannot resume macro-page injection: {}", error);
             return RunResult::invalidOptions;
         }
     }
+    else if (!originalOptions.overwrite)
+    {
+        auto filesystemError = std::error_code{};
+        if (pathExistsNoFollow(detail::toFilesystemAccessPath(*outputDirectory), filesystemError) && !filesystemError)
+        {
+            auto collisionCount = std::size_t{0};
+            auto firstCollision = std::filesystem::path{};
+            for (const auto& file : collection.files)
+            {
+                if (isStopRequested())
+                {
+                    log::warn("Macro-page injection stopped by user request during output collision check.");
+                    return RunResult::stopped;
+                }
+                const auto target = *outputDirectory / file.relativePath;
+                auto targetError = std::error_code{};
+                const auto exists = pathExistsNoFollow(detail::toFilesystemAccessPath(target), targetError);
+                if (targetError)
+                {
+                    log::error("Could not inspect output preset path {}: {}", target.string(), targetError.message());
+                    return RunResult::invalidOptions;
+                }
+                if (exists)
+                {
+                    if (collisionCount == 0)
+                        firstCollision = file.relativePath;
+                    ++collisionCount;
+                }
+            }
+            if (collisionCount > 0)
+            {
+                auto resumeCheckError = std::error_code{};
+                const auto hasResumeSession = pathExistsNoFollow(resumePaths.manifest, resumeCheckError) && !resumeCheckError;
+                if (hasResumeSession)
+                {
+                    log::error("Output directory already contains {} colliding preset(s) (first: {}). Use --resume to continue the "
+                               "interrupted run, or --overwrite to replace existing presets.",
+                               collisionCount, firstCollision.string());
+                }
+                else
+                {
+                    log::error("Output directory already contains {} colliding preset(s) (first: {}). Use --overwrite to replace existing "
+                               "presets, or choose an empty/new output directory.",
+                               collisionCount, firstCollision.string());
+                }
+                return RunResult::invalidOptions;
+            }
+        }
+        else if (filesystemError)
+        {
+            log::error("Could not inspect output directory {}: {}", outputDirectory->string(), filesystemError.message());
+            return RunResult::invalidOptions;
+        }
+    }
+
+    const auto validateAndHashBatch = [](const std::vector<std::filesystem::path>& presetPaths, const std::string_view label,
+                                         std::vector<std::string>& hashesOut, std::string& batchError) -> RunResult
+    {
+        const auto total = presetPaths.size();
+        hashesOut.assign(total, {});
+        batchError.clear();
+        if (total == 0)
+            return RunResult::success;
+
+        constexpr auto kProgressInterval = std::chrono::seconds{2};
+        const auto hardwareThreads = std::thread::hardware_concurrency();
+        const auto workerCount = total <= 64 ? std::size_t{1} : std::clamp<std::size_t>(hardwareThreads == 0 ? 4 : hardwareThreads, 1, 8);
+
+        if (workerCount == 1)
+        {
+            auto nextProgress = std::chrono::steady_clock::now() + kProgressInterval;
+            for (std::size_t index = 0; index < total; ++index)
+            {
+                if (isStopRequested())
+                    return RunResult::stopped;
+                const auto hash = detail::validateAndHashMacroPagePresetFile(presetPaths[index], batchError);
+                if (!hash)
+                    return RunResult::invalidOptions;
+                hashesOut[index] = *hash;
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= nextProgress && index + 1 < total)
+                {
+                    const auto done = index + 1;
+                    const auto percent = static_cast<int>((done * 100U) / total);
+                    log::info("{}: {}/{} ({}%)...", label, done, total, percent);
+                    nextProgress = now + kProgressInterval;
+                }
+            }
+            return RunResult::success;
+        }
+
+        auto nextIndex = std::atomic<std::size_t>{0};
+        auto completedCount = std::atomic<std::size_t>{0};
+        auto failed = std::atomic<bool>{false};
+        auto errorMutex = std::mutex{};
+        auto firstFailedIndex = total;
+        auto firstError = std::string{};
+
+        auto workers = std::vector<std::thread>{};
+        workers.reserve(workerCount);
+        for (std::size_t worker = 0; worker < workerCount; ++worker)
+        {
+            workers.emplace_back(
+                [&]
+                {
+                    while (!isStopRequested() && !failed.load(std::memory_order_acquire))
+                    {
+                        const auto index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                        if (index >= total)
+                            break;
+                        auto localError = std::string{};
+                        const auto hash = detail::validateAndHashMacroPagePresetFile(presetPaths[index], localError);
+                        if (!hash)
+                        {
+                            const auto lock = std::scoped_lock{errorMutex};
+                            if (index < firstFailedIndex)
+                            {
+                                firstFailedIndex = index;
+                                firstError = std::move(localError);
+                            }
+                            failed.store(true, std::memory_order_release);
+                            break;
+                        }
+                        hashesOut[index] = *hash;
+                        completedCount.fetch_add(1, std::memory_order_release);
+                    }
+                });
+        }
+
+        auto nextProgress = std::chrono::steady_clock::now() + kProgressInterval;
+        while (completedCount.load(std::memory_order_acquire) < total && !failed.load(std::memory_order_acquire) && !isStopRequested())
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= nextProgress)
+            {
+                const auto done = completedCount.load(std::memory_order_acquire);
+                if (done < total)
+                {
+                    const auto percent = static_cast<int>((done * 100U) / total);
+                    log::info("{}: {}/{} ({}%)...", label, done, total, percent);
+                }
+                nextProgress = now + kProgressInterval;
+            }
+        }
+        for (auto& worker : workers)
+        {
+            if (worker.joinable())
+                worker.join();
+        }
+        if (isStopRequested())
+            return RunResult::stopped;
+        if (failed.load(std::memory_order_acquire))
+        {
+            batchError = std::move(firstError);
+            return RunResult::invalidOptions;
+        }
+        return RunResult::success;
+    };
+
+    log::info("Found {} .vstpreset file(s). Validating and hashing source presets...", collection.files.size());
+    auto sourcePaths = std::vector<std::filesystem::path>{};
+    sourcePaths.reserve(collection.files.size());
+    for (const auto& file : collection.files)
+        sourcePaths.push_back(file.sourcePath);
+
+    auto sourceHashes = std::vector<std::string>{};
+    const auto preflightBatchResult = validateAndHashBatch(sourcePaths, "Preflighting inputs", sourceHashes, error);
+    if (preflightBatchResult == RunResult::stopped)
+    {
+        log::warn("Macro-page injection stopped by user request during preflight.");
+        return RunResult::stopped;
+    }
+    if (preflightBatchResult != RunResult::success)
+    {
+        log::error("{}", error);
+        return RunResult::invalidOptions;
+    }
+    log::info("Validated and hashed {} source preset(s).", collection.files.size());
+
+    auto manifest =
+        detail::MacroPageInjectionManifest{*inputDirectory, *outputDirectory, *donorPreset, *donorHash, originalOptions.recursive, {}};
+    manifest.files.reserve(collection.files.size());
+    for (std::size_t index = 0; index < collection.files.size(); ++index)
+        manifest.files.push_back({collection.files[index].relativePath, std::move(sourceHashes[index])});
+
+    if (originalOptions.resume)
+    {
+        if (!detail::macroPageInjectionManifestsMatch(manifest, previousManifest, error))
+        {
+            log::error("Cannot resume macro-page injection: {}", error);
+            return RunResult::invalidOptions;
+        }
+
+        if (!completed.records.empty())
+        {
+            log::info("Verifying {} previously completed preset(s) for --resume...", completed.records.size());
+            auto completedIndices = std::vector<std::size_t>{};
+            auto completedPaths = std::vector<std::filesystem::path>{};
+            completedIndices.reserve(completed.records.size());
+            completedPaths.reserve(completed.records.size());
+            for (const auto& [index, record] : completed.records)
+            {
+                const auto& source = manifest.files[index];
+                if (record.sourceSha256 != source.sourceSha256)
+                {
+                    log::error("Resumable macro-page source hash mismatch for {}.", source.relativePath.string());
+                    return RunResult::invalidOptions;
+                }
+                completedIndices.push_back(index);
+                completedPaths.push_back(*outputDirectory / source.relativePath);
+            }
+
+            auto verifiedHashes = std::vector<std::string>{};
+            const auto verifyResult = validateAndHashBatch(completedPaths, "Verifying completed presets", verifiedHashes, error);
+            if (verifyResult == RunResult::stopped)
+            {
+                log::warn("Macro-page injection stopped by user request during resume verification.");
+                return RunResult::stopped;
+            }
+            if (verifyResult != RunResult::success)
+            {
+                log::error("Resumable macro-page output is inconsistent: {}", error);
+                return RunResult::invalidOptions;
+            }
+            for (std::size_t i = 0; i < completedIndices.size(); ++i)
+            {
+                const auto index = completedIndices[i];
+                if (verifiedHashes[i] != completed.records.at(index).outputSha256)
+                {
+                    log::error("Resumable macro-page output hash does not match its completion record: {}", completedPaths[i].string());
+                    return RunResult::invalidOptions;
+                }
+            }
+            log::info("Verified {} completed preset(s); {} preset(s) remaining.", completed.records.size(),
+                      manifest.files.size() - completed.records.size());
+        }
+    }
     else
     {
-        std::filesystem::create_directories(paths.runtime, filesystemError);
-        if (!filesystemError)
-            std::filesystem::create_directories(paths.presets, filesystemError);
-        if (filesystemError || !detail::writeMacroPageInjectionManifest(paths.manifest, manifest, error))
+        if (!detail::cleanupMacroPageDirectory(resumePaths.root, resumePaths.stateRoot, error))
         {
-            log::error("Could not initialize macro-page work directory: {}", filesystemError ? filesystemError.message() : error);
+            log::error("Could not reset stale macro-page resume session: {}", error);
+            return RunResult::runtimeSetupFailed;
+        }
+        auto filesystemError = std::error_code{};
+        std::filesystem::create_directories(resumePaths.root, filesystemError);
+        if (filesystemError || !detail::writeMacroPageInjectionManifest(resumePaths.manifest, manifest, error))
+        {
+            log::error("Could not initialize macro-page resume session: {}", filesystemError ? filesystemError.message() : error);
             auto cleanupError = std::string{};
-            detail::cleanupMacroPageInjectionWorkDirectory(paths, *outputDirectory, cleanupError);
+            detail::cleanupMacroPageDirectory(resumePaths.root, resumePaths.stateRoot, cleanupError);
             return RunResult::runtimeSetupFailed;
         }
     }
+
+    auto pending = std::vector<std::size_t>{};
+    pending.reserve(manifest.files.size() - completed.records.size());
+    for (std::size_t index = 0; index < manifest.files.size(); ++index)
+        if (!completed.records.contains(index))
+            pending.push_back(index);
 
     const auto resumeCommand = [&]
     {
@@ -3374,80 +3708,88 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         command += " --resume";
         return command;
     };
-    const auto retainWorkAndReturn = [&](const RunResult result)
+    const auto finishWithFailure = [&](const RunResult result)
     {
-        log::warn("Macro-page work was retained at {}.", paths.root.string());
-        log::warn("Resume with: {}", resumeCommand());
+        if (originalOptions.resume || !completed.records.empty())
+        {
+            log::warn("Macro-page injection paused with {}/{} preset(s) published in {}.", completed.records.size(), manifest.files.size(),
+                      outputDirectory->string());
+            log::warn("Resume with: {}", resumeCommand());
+        }
+        else
+        {
+            auto cleanupError = std::string{};
+            detail::cleanupMacroPageDirectory(resumePaths.root, resumePaths.stateRoot, cleanupError);
+        }
         return result;
     };
 
-    auto completed = detail::readMacroPageInjectionCompletions(paths.completionJournal, manifest.files.size());
-    if (!completed.errors.empty())
+    if (pending.empty())
     {
-        for (const auto& message : completed.errors)
-            log::error("{}", message);
-        return retainWorkAndReturn(RunResult::invalidOptions);
+        if (!detail::cleanupMacroPageDirectory(resumePaths.root, resumePaths.stateRoot, error))
+            log::warn("All macro-page presets are already complete, but resume-session cleanup failed: {}", error);
+        log::info("All {} HALion Sonic Program preset(s) are already published in {}.", manifest.files.size(), outputDirectory->string());
+        return RunResult::success;
     }
-    for (const auto& [index, record] : completed.records)
+
+    const auto tempPaths = detail::makeMacroPageInjectionTempPaths();
+    ScopedMacroPageTempDirectory tempWorkspace{tempPaths.root};
     {
-        const auto& source = manifest.files[index];
-        const auto stagedPreset = paths.presets / source.relativePath;
-        if (record.sourceSha256 != source.sourceSha256 || !validateVstPresetFile(stagedPreset, error))
+        auto filesystemError = std::error_code{};
+        std::filesystem::create_directories(tempPaths.runtime, filesystemError);
+        if (!filesystemError)
+            std::filesystem::create_directories(tempPaths.presets, filesystemError);
+        if (filesystemError)
         {
-            log::error("Resumable macro-page output {} is inconsistent: {}", stagedPreset.string(), error);
-            return retainWorkAndReturn(RunResult::invalidOptions);
-        }
-        const auto outputHash = detail::sha256MacroPageInjectionFile(stagedPreset, error);
-        if (!outputHash || *outputHash != record.outputSha256)
-        {
-            log::error("Resumable macro-page output hash does not match its completion record: {}", stagedPreset.string());
-            return retainWorkAndReturn(RunResult::invalidOptions);
+            log::error("Could not create temporary macro-page workspace {}: {}", tempPaths.root.string(), filesystemError.message());
+            return finishWithFailure(RunResult::runtimeSetupFailed);
         }
     }
 
-    auto pending = std::vector<std::size_t>{};
-    pending.reserve(manifest.files.size() - completed.records.size());
-    for (std::size_t index = 0; index < manifest.files.size(); ++index)
-        if (!completed.records.contains(index))
-            pending.push_back(index);
-
-    auto runtimeOptions = toRuntimeOptions(originalOptions, paths);
+    auto runtimeOptions = toRuntimeOptions(originalOptions, tempPaths);
     const auto receiptPath = toStdPath(getHalionUserScriptDirectory()) /
                              (std::string{kMacroPageInjectionReceiptPrefix} + juce::Uuid().toString().toStdString() + ".log");
     ScopedMacroPageReceiptFile receiptFile{receiptPath};
     if (!removeRegularFileIfPresent(receiptPath, "macro-page receipt", error))
     {
         log::error("{}", error);
-        return retainWorkAndReturn(RunResult::runtimeSetupFailed);
+        return finishWithFailure(RunResult::runtimeSetupFailed);
     }
     auto preflight = detail::MacroPageInjectionRuntimeConfig{
-        *donorPreset, paths.presets, receiptPath, juce::Uuid().toString().toStdString(), true, false, true, {}};
-    if (!writeMacroPageRuntime(preflight, paths, error))
+        *donorPreset, tempPaths.presets, receiptPath, juce::Uuid().toString().toStdString(), true, false, true, {}};
+    if (!writeMacroPageRuntime(preflight, tempPaths, error))
     {
         log::error("{}", error);
-        return retainWorkAndReturn(RunResult::runtimeSetupFailed);
+        return finishWithFailure(RunResult::runtimeSetupFailed);
     }
     log::info("Validating macro donor in HALion before processing {} pending preset(s).", pending.size());
     const auto preflightResult = runDetailed(runtimeOptions);
     if (preflightResult != RunResult::success)
     {
         log::error("Macro donor preflight failed in HALion.");
-        return retainWorkAndReturn(isInfrastructureChunkFailure(preflightResult) ? preflightResult : RunResult::macroPageInjectionFailed);
+        return finishWithFailure(isInfrastructureChunkFailure(preflightResult) ? preflightResult : RunResult::macroPageInjectionFailed);
+    }
+
+    if (!ensureOutputDirectoryExists(*outputDirectory, error))
+    {
+        log::error("{}", error);
+        return finishWithFailure(RunResult::runtimeSetupFailed);
     }
 
     auto hadProcessingFailure = false;
-    const auto chunkCount = pending.empty() ? std::size_t{}
-                                            : (pending.size() + static_cast<std::size_t>(originalOptions.chunkSize) - 1) /
-                                                  static_cast<std::size_t>(originalOptions.chunkSize);
+    const auto allowDestinationOverwrite = originalOptions.overwrite || originalOptions.resume;
+    const auto chunkCount =
+        (pending.size() + static_cast<std::size_t>(originalOptions.chunkSize) - 1) / static_cast<std::size_t>(originalOptions.chunkSize);
     for (std::size_t chunk = 0; chunk < chunkCount; ++chunk)
     {
         if (isStopRequested())
-            return retainWorkAndReturn(RunResult::stopped);
+            return finishWithFailure(RunResult::stopped);
 
         const auto begin = chunk * static_cast<std::size_t>(originalOptions.chunkSize);
         const auto end = std::min(pending.size(), begin + static_cast<std::size_t>(originalOptions.chunkSize));
         auto config = detail::MacroPageInjectionRuntimeConfig{
-            *donorPreset, paths.presets, receiptPath, juce::Uuid().toString().toStdString(), false, false, originalOptions.failFast, {}};
+            *donorPreset, tempPaths.presets,        receiptPath, juce::Uuid().toString().toStdString(), false,
+            false,        originalOptions.failFast, {}};
         auto expectedIndices = std::vector<std::size_t>{};
         expectedIndices.reserve(end - begin);
         config.entries.reserve(end - begin);
@@ -3455,20 +3797,20 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         {
             const auto index = pending[position];
             const auto& source = collection.files[index];
-            if (!ensureSafeRelativeDirectory(paths.presets, source.relativePath.parent_path(), error) ||
-                !detail::removeMacroPageInjectionStagedPreset(paths, source.relativePath, error))
+            if (!ensureSafeRelativeDirectory(tempPaths.presets, source.relativePath.parent_path(), error) ||
+                !detail::removeMacroPageInjectionStagedPreset(tempPaths.presets, source.relativePath, error))
             {
                 log::error("{}", error);
-                return retainWorkAndReturn(RunResult::runtimeSetupFailed);
+                return finishWithFailure(RunResult::runtimeSetupFailed);
             }
             expectedIndices.push_back(index);
             config.entries.push_back({index, source.sourcePath, source.relativePath});
         }
 
-        if (!removeRegularFileIfPresent(receiptPath, "macro-page receipt", error) || !writeMacroPageRuntime(config, paths, error))
+        if (!removeRegularFileIfPresent(receiptPath, "macro-page receipt", error) || !writeMacroPageRuntime(config, tempPaths, error))
         {
             log::error("{}", error);
-            return retainWorkAndReturn(RunResult::runtimeSetupFailed);
+            return finishWithFailure(RunResult::runtimeSetupFailed);
         }
 
         log::info("Starting macro-page save phase {}/{} with {} preset(s).", chunk + 1, chunkCount, expectedIndices.size());
@@ -3477,7 +3819,7 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         if (!detail::readMacroPageInjectionReceiptFile(receiptPath, saveReceiptText, error))
         {
             log::error("{}", error);
-            return retainWorkAndReturn(RunResult::runtimeSetupFailed);
+            return finishWithFailure(RunResult::runtimeSetupFailed);
         }
         const auto saveReceipt = detail::parseMacroPageInjectionReceipt(saveReceiptText, config.token, expectedIndices);
         for (const auto& [index, message] : saveReceipt.reportedFailures)
@@ -3491,15 +3833,15 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
             hadProcessingFailure = true;
         }
         if (saveResult == RunResult::stopped || saveResult == RunResult::startupStopped)
-            return retainWorkAndReturn(RunResult::stopped);
+            return finishWithFailure(RunResult::stopped);
         if (isInfrastructureChunkFailure(saveResult))
-            return retainWorkAndReturn(saveResult);
+            return finishWithFailure(saveResult);
 
         config.validateOnly = true;
-        if (!removeRegularFileIfPresent(receiptPath, "macro-page receipt", error) || !writeMacroPageRuntime(config, paths, error))
+        if (!removeRegularFileIfPresent(receiptPath, "macro-page receipt", error) || !writeMacroPageRuntime(config, tempPaths, error))
         {
             log::error("{}", error);
-            return retainWorkAndReturn(RunResult::runtimeSetupFailed);
+            return finishWithFailure(RunResult::runtimeSetupFailed);
         }
         log::info("Starting macro-page validation phase {}/{}.", chunk + 1, chunkCount);
         const auto validationResult = runDetailed(runtimeOptions);
@@ -3507,7 +3849,7 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         if (!detail::readMacroPageInjectionReceiptFile(receiptPath, validationReceiptText, error))
         {
             log::error("{}", error);
-            return retainWorkAndReturn(RunResult::runtimeSetupFailed);
+            return finishWithFailure(RunResult::runtimeSetupFailed);
         }
         const auto receipt = detail::parseMacroPageInjectionReceipt(validationReceiptText, config.token, expectedIndices);
         auto accepted = std::set<std::size_t>{};
@@ -3521,31 +3863,50 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
                 log::error("{}", message);
             hadProcessingFailure = true;
         }
-        else
+        else if (!receipt.completedIndices.empty())
         {
-            for (const auto index : receipt.completedIndices)
+            log::info("Restoring VST3 Info metadata and publishing chunk {}/{} ({} preset(s))...", chunk + 1, chunkCount,
+                      receipt.completedIndices.size());
+            constexpr auto kPublishProgressInterval = std::chrono::seconds{2};
+            auto nextPublishProgress = std::chrono::steady_clock::now() + kPublishProgressInterval;
+            for (std::size_t ordinal = 0; ordinal < receipt.completedIndices.size(); ++ordinal)
             {
+                if (isStopRequested())
+                    return finishWithFailure(RunResult::stopped);
+
+                const auto index = receipt.completedIndices[ordinal];
                 const auto& manifestFile = manifest.files[index];
-                const auto stagedPreset = paths.presets / manifestFile.relativePath;
-                if (!validateVstPresetFile(stagedPreset, error) ||
-                    !detail::restoreVstPresetInfoChunk(collection.files[index].sourcePath, stagedPreset, error) ||
-                    !validateVstPresetFile(stagedPreset, error))
+                const auto stagedPreset = tempPaths.presets / manifestFile.relativePath;
+                const auto destinationPreset = *outputDirectory / manifestFile.relativePath;
+                auto outputHash = std::string{};
+                if (!ensureSafeRelativeDirectory(*outputDirectory, manifestFile.relativePath.parent_path(), error) ||
+                    !detail::publishVstPresetWithRestoredInfoChunk(collection.files[index].sourcePath, stagedPreset, destinationPreset,
+                                                                   allowDestinationOverwrite, outputHash, error))
                 {
                     log::error("Macro-page post-processing failed for {}: {}", manifestFile.relativePath.string(), error);
                     hadProcessingFailure = true;
                     continue;
                 }
-                const auto outputHash = detail::sha256MacroPageInjectionFile(stagedPreset, error);
-                if (!outputHash || !detail::appendMacroPageInjectionCompletion(
-                                       paths.completionJournal, {index, manifestFile.sourceSha256, outputHash.value_or("")}, error))
+                if (!detail::appendMacroPageInjectionCompletion(resumePaths.completionJournal,
+                                                                {index, manifestFile.sourceSha256, outputHash}, error))
                 {
                     log::error("Could not commit macro-page completion for {}: {}", manifestFile.relativePath.string(), error);
-                    return retainWorkAndReturn(RunResult::runtimeSetupFailed);
+                    return finishWithFailure(RunResult::runtimeSetupFailed);
                 }
-                completed.records.emplace(index, detail::MacroPageInjectionCompletion{index, manifestFile.sourceSha256, *outputHash});
+                completed.records.emplace(index, detail::MacroPageInjectionCompletion{index, manifestFile.sourceSha256, outputHash});
                 accepted.insert(index);
-                log::info("Completed macro-page injection {}/{}: {}", completed.records.size(), manifest.files.size(),
-                          manifestFile.relativePath.string());
+
+                auto stageCleanupError = std::string{};
+                if (!detail::removeMacroPageInjectionStagedPreset(tempPaths.presets, manifestFile.relativePath, stageCleanupError))
+                    log::warn("Could not remove temporary staged preset {}: {}", stagedPreset.string(), stageCleanupError);
+
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= nextPublishProgress && ordinal + 1 < receipt.completedIndices.size())
+                {
+                    log::info("Publishing chunk {}/{}: {}/{} preset(s)...", chunk + 1, chunkCount, ordinal + 1,
+                              receipt.completedIndices.size());
+                    nextPublishProgress = now + kPublishProgressInterval;
+                }
             }
         }
 
@@ -3553,12 +3914,14 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
         {
             if (accepted.contains(index))
                 continue;
-            if (!detail::removeMacroPageInjectionStagedPreset(paths, manifest.files[index].relativePath, error))
-            {
-                log::error("{}", error);
-                return retainWorkAndReturn(RunResult::cleanupFailed);
-            }
+            auto stageCleanupError = std::string{};
+            if (!detail::removeMacroPageInjectionStagedPreset(tempPaths.presets, manifest.files[index].relativePath, stageCleanupError))
+                log::warn("Could not remove incomplete temporary staged preset {}: {}", manifest.files[index].relativePath.string(),
+                          stageCleanupError);
         }
+
+        log::info("Published chunk {}/{}: {}/{} preset(s) completed.", chunk + 1, chunkCount, completed.records.size(),
+                  manifest.files.size());
 
         if (saveResult != RunResult::success || validationResult != RunResult::success || accepted.size() != expectedIndices.size())
         {
@@ -3566,9 +3929,9 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
             log::error("Macro-page chunk {}/{} completed with {} of {} presets accepted.", chunk + 1, chunkCount, accepted.size(),
                        expectedIndices.size());
             if (validationResult == RunResult::stopped || validationResult == RunResult::startupStopped)
-                return retainWorkAndReturn(RunResult::stopped);
+                return finishWithFailure(RunResult::stopped);
             if (isInfrastructureChunkFailure(validationResult))
-                return retainWorkAndReturn(validationResult);
+                return finishWithFailure(validationResult);
             if (originalOptions.failFast)
                 break;
         }
@@ -3576,32 +3939,14 @@ RunResult Bridge::Impl::injectMacroPageDetailed(const VstPresetMacroPageInjectio
 
     if (hadProcessingFailure || completed.records.size() != manifest.files.size())
     {
-        log::error("Macro-page injection is incomplete: {} of {} presets are durably staged.", completed.records.size(),
-                   manifest.files.size());
-        return retainWorkAndReturn(RunResult::macroPageInjectionFailed);
+        log::error("Macro-page injection is incomplete: {} of {} presets are published.", completed.records.size(), manifest.files.size());
+        return finishWithFailure(RunResult::macroPageInjectionFailed);
     }
 
-    for (const auto& [index, record] : completed.records)
-    {
-        const auto stagedPreset = paths.presets / manifest.files[index].relativePath;
-        const auto outputHash = detail::sha256MacroPageInjectionFile(stagedPreset, error);
-        if (!outputHash || *outputHash != record.outputSha256 || !validateVstPresetFile(stagedPreset, error))
-        {
-            log::error("Final macro-page staging validation failed for {}: {}", stagedPreset.string(), error);
-            return retainWorkAndReturn(RunResult::macroPageInjectionFailed);
-        }
-    }
+    if (!detail::cleanupMacroPageDirectory(resumePaths.root, resumePaths.stateRoot, error))
+        log::warn("Macro-page presets were published successfully, but resume-session cleanup failed: {}", error);
 
-    if (!detail::publishMacroPageInjectionPresets(paths, *outputDirectory, error))
-    {
-        log::error("{}", error);
-        return retainWorkAndReturn(RunResult::cleanupFailed);
-    }
     log::info("Published {} HALion Sonic Program preset(s) to {}.", manifest.files.size(), outputDirectory->string());
-
-    if (!detail::cleanupMacroPageInjectionWorkDirectory(paths, *outputDirectory, error))
-        log::warn("Macro-page presets were published successfully, but work-directory cleanup failed: {}", error);
-
     return RunResult::success;
 }
 

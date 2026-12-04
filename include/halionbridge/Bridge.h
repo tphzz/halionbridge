@@ -84,6 +84,7 @@ struct VstPresetMacroPageInjectionOptions
     int chunkSize = 1000;
     bool recursive = false;
     bool resume = false;
+    bool overwrite = false;
     bool failFast = false;
     bool showGui = false;
     bool forceScan = false;

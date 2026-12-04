@@ -732,6 +732,7 @@ VstPresetMacroPageInjectionOptionsParseResult parseVstPresetMacroPageInjectionOp
     app.add_option("--timeout-seconds", timeoutValues)->expected(1);
     app.add_flag("--recursive", options.recursive);
     app.add_flag("--resume", options.resume);
+    app.add_flag("--overwrite", options.overwrite);
     app.add_flag("--fail-fast", options.failFast);
     app.add_flag("--no-timeout", noTimeoutRequested);
     app.add_flag("--gui", options.showGui);
@@ -754,6 +755,13 @@ VstPresetMacroPageInjectionOptionsParseResult parseVstPresetMacroPageInjectionOp
     if (inputText.empty() || outputText.empty() || donorText.empty())
     {
         addError(result.diagnostics, "inject-macro-page requires --input-directory, --output-directory, and --donor-preset.");
+        result.errorKind = CliParseErrorKind::syntax;
+        return result;
+    }
+
+    if (options.resume && options.overwrite)
+    {
+        addError(result.diagnostics, "--resume and --overwrite cannot be combined.");
         result.errorKind = CliParseErrorKind::syntax;
         return result;
     }
