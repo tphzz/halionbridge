@@ -238,9 +238,9 @@ function hb.create_layer(ctx, name)
 
     -- SFZ's default amp velocity response uses a squared curve. In HALion this
     -- is controlled by the Main-section velocity curve on program/layer
-    -- elements, not by the amp-envelope point curve. Probe 030 verified curve
-    -- index 1 as HALion's Squared mode. Disable inheritance so generated SFZ
-    -- layers do not depend on the parent program's current UI setting.
+    -- elements, not by the amp-envelope point curve. Curve index 1 selects
+    -- HALion's Squared mode. Disable inheritance so generated SFZ layers do
+    -- not depend on the parent program's current UI setting.
     hb.set_parameter_if_available(ctx, layer, "InheritVelocitySettings", false)
     hb.set_parameter_if_available(ctx, layer, "VelocityToLevelCurve", 1)
 
@@ -447,10 +447,10 @@ function hb.apply_optional_sample_fields(ctx, zone, region)
     local sample_end = type(playback) == "table" and (playback.finish or playback["end"]) or region and region.sample_end
     local sample_natural_end = type(playback) == "table" and playback.natural_end or region and region.sample_natural_end
     if sample_end then
-        -- SFZ end is inclusive, but HALion's SampleEnd is a marker position.
-        -- Probe 037 verified that SFZ end=N must be written as N+1. Write the
-        -- end marker before SampleStart because HALion can clamp a later start
-        -- marker against its current end marker.
+        -- SFZ end is inclusive, while HALion's SampleEnd is a marker position,
+        -- so SFZ end=N must be written as N+1. Write the end marker before
+        -- SampleStart because HALion can clamp a later start marker against
+        -- its current end marker.
         hb.set_parameter_if_available(ctx, zone, "SampleOsc.SampleEnd", sfz_inclusive_end_to_halion_marker(sample_end))
     elseif sample_natural_end then
         -- HALion can leave SampleEnd at zero for newly loaded sample zones. If
@@ -471,10 +471,9 @@ function hb.apply_optional_sample_fields(ctx, zone, region)
         local loop_mode = type(loop) == "table" and loop.mode or region and region.loop_mode
         -- SFZ loop_end is the last sample played in the loop. HALion's loop end
         -- field is a marker position, so a 200-sample cycle with SFZ
-        -- loop_end=199 must be written as loop end marker 200. Probe 041 showed
-        -- that SampleEnd must not be truncated to the loop end for looped
-        -- samples with post-loop tails; only explicit SFZ end=... writes the
-        -- sample end marker above.
+        -- loop_end=199 must be written as loop end marker 200. SampleEnd must
+        -- not be truncated to the loop end for looped samples with post-loop
+        -- tails; only explicit SFZ end=... writes the sample end marker above.
         hb.set_parameter_if_available(ctx, zone, "SampleOsc.PlaybackMode", 0)
         hb.set_parameter_if_available(ctx, zone, "SampleOsc.LoopSelect", 0)
         hb.set_parameter_if_available(ctx, zone, "SampleOsc.SustainLoopModeA", halion_sustain_loop_mode(loop_mode))

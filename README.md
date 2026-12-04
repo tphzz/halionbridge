@@ -63,10 +63,6 @@ For source formats such as SFZ and Yamaha DX7 SysEx, halionbridge can also gener
 
 Portable ZIP packages are provided for Windows x64, Windows ARM64, and macOS Universal (Apple Silicon and Intel, macOS 13.3 or newer). Extract the package and run its `halionbridge` executable; no installer or separate JUCE installation is needed. HALion 7 must be installed and activated for preset processing. On Windows ARM64, use an ARM64-compatible HALion installation.
 
-See [manual build workflows](DEVELOPMENT.md#github-actions) for selecting a branch, building one or all platforms, and downloading build artifacts.
-
-The All Platforms Release workflow prepares an unpublished release draft. Rebuilding an existing release tag preserves its notes and assets; branch builds refresh one `snapshot/<branch-name>` prerelease draft. The workflow reports the release URL for review.
-
 Before running the generic builder, open HALion's **Options Editor**, go to **Scripting**, and make sure the HALion user scripts directory is listed in **Library Search Paths**:
 
 - Windows: `C:\Users\<username>\Documents\Steinberg\HALion\Library\scripts`
@@ -249,7 +245,7 @@ Press Ctrl+C to stop a run. Conversion commands stop at converter checkpoints be
 
 ## Building From Source
 
-Source builds use C++23 and JUCE 9.0.5. Initialize the pinned Git submodules before building; see [DEVELOPMENT.md](DEVELOPMENT.md) for the Windows and macOS toolchain requirements and build commands. Prebuilt executables do not require a separate JUCE installation.
+Source builds use C++23 and JUCE 9.0.6. Initialize the pinned Git submodules before building; see [DEVELOPMENT.md](DEVELOPMENT.md) for the Windows and macOS toolchain requirements and build commands. Prebuilt executables do not require a separate JUCE installation.
 
 ## License And Notices
 
