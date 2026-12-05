@@ -119,7 +119,8 @@ class VstPresetInspectionTests final : public juce::UnitTest
                 std::filesystem::path("C:/Users/Test/Documents/Steinberg/halionbridge-inspect-unit"),
                 std::filesystem::path("C:/Users/Test/Documents/Steinberg/halionbridge-inspect-unit/report.json"),
                 {{std::filesystem::path("C:/Presets/One.vstpreset"), std::filesystem::path("One.vstpreset")},
-                 {std::filesystem::path("C:/Presets/Nested/Two.vstpreset"), std::filesystem::path("Nested/Two.vstpreset")}}};
+                 {std::filesystem::path("C:/Presets/Nested/Two.vstpreset"), std::filesystem::path("Nested/Two.vstpreset")}},
+                {}};
 
             const auto text = halionbridge::detail::createVstPresetInspectionRuntimeModuleText(config);
             expect(text.find("HALIONBRIDGE_PRESET_INSPECTION_ROOT") != std::string::npos);

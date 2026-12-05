@@ -3296,9 +3296,12 @@ RunResult Bridge::Impl::remapVstPresetsDetailed(const VstPresetRemapOptions& opt
     for (const auto& file : collection.files)
         relativePresetPaths.push_back(file.relativePath.generic_string());
 
-    auto runtimeConfig =
-        detail::PresetRemapRuntimeConfig{stageDirectory, std::move(relativePresetPaths), detail::normalizePresetRemapRoot(options.oldRoot),
-                                         detail::normalizePresetRemapRoot(options.newRoot), options.presetPluginCode};
+    auto runtimeConfig = detail::PresetRemapRuntimeConfig{stageDirectory,
+                                                          std::move(relativePresetPaths),
+                                                          detail::normalizePresetRemapRoot(options.oldRoot),
+                                                          detail::normalizePresetRemapRoot(options.newRoot),
+                                                          options.presetPluginCode,
+                                                          {}};
 
     const auto remapResult = runPresetRemapInvocation(options, runtimeConfig);
     if (remapResult != RunResult::success)
@@ -3384,7 +3387,7 @@ RunResult Bridge::Impl::inspectVstPresetsDetailed(const VstPresetInspectionOptio
     }
 
     const auto reportPath = runtimeRoot / "inspection-report.json";
-    const auto config = detail::VstPresetInspectionRuntimeConfig{runtimeRoot, reportPath, collection.files};
+    const auto config = detail::VstPresetInspectionRuntimeConfig{runtimeRoot, reportPath, collection.files, {}};
     log::info("Inspecting {} .vstpreset file(s) through HALion.", static_cast<int>(collection.files.size()));
 
     const auto invocationResult = runPresetInspectionInvocation(options, config);

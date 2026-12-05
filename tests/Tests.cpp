@@ -610,7 +610,7 @@ class BridgeTests : public juce::UnitTest
                 relativePresetPaths.push_back(file.relativePath.generic_string());
 
             const auto runtimeText = halionbridge::detail::createPresetRemapRuntimeModuleText(
-                {halionbridge::detail::toStdPath(stageDir), relativePresetPaths, "C:\\old\\Samples", "D:\\new\\Samples", "HS"});
+                {halionbridge::detail::toStdPath(stageDir), relativePresetPaths, "C:\\old\\Samples", "D:\\new\\Samples", "HS", {}});
             expect(runtimeText.find("HALIONBRIDGE_PRESET_REMAP_ROOT") != std::string::npos);
             expect(runtimeText.find("HALIONBRIDGE_PROGRESS_LOG = nil") != std::string::npos);
             expect(runtimeText.find("HALIONBRIDGE_PRESET_REMAP_PRESETS") != std::string::npos);
