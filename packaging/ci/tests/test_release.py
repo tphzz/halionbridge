@@ -87,9 +87,22 @@ class ReleaseTests(unittest.TestCase):
                         archive.writestr(name, "notice")
                 release.write_manifest(package, platform, self.context())
             self.assertEqual(len(release.verify_assets(root, self.context())), 3)
-            for key, value in (("sha", "b" * 40), ("run_attempt", 2), ("configuration", "Debug")):
+            # Re-run failed jobs: earlier attempts of the same run_id/sha are accepted.
+            self.assertEqual(len(release.verify_assets(root, dict(self.context(), run_attempt=2))), 3)
+            for key, value in (("sha", "b" * 40), ("run_id", 124), ("configuration", "Debug")):
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     release.verify_assets(root, dict(self.context(), **{key: value}))
+            # Future or non-positive manifest run_attempt values are rejected.
+            manifest_path = root / "windows-x64.json"
+            original_manifest = manifest_path.read_text(encoding="utf-8")
+            for bad_attempt in (0, 2):
+                with self.subTest(bad_attempt=bad_attempt):
+                    data = json.loads(original_manifest)
+                    data["run_attempt"] = bad_attempt
+                    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        release.verify_assets(root, self.context())
+            manifest_path.write_text(original_manifest, encoding="utf-8")
             (root / "halionbridge-main-aaaaaaa-windows-x64.zip").write_bytes(b"tampered")
             with self.assertRaises(ValueError):
                 release.verify_assets(root, self.context())
