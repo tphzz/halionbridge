@@ -110,6 +110,7 @@ set(HALIONBRIDGE_LIBRARY_SOURCES
     src/BuildFile.cpp
     src/PathUtils.cpp
     src/PluginScan.cpp
+    src/ProgressLog.cpp
     src/ProgressMarkers.cpp
     src/PresetInspection.cpp
     src/PresetRemap.cpp

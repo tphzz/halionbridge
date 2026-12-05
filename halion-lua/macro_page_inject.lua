@@ -534,11 +534,24 @@ end
 
 return function(ctx)
     validateConfiguration(ctx)
+    if PREFLIGHT then
+        local ok, preflightError = pcall(function()
+            local donor = load(DONOR_PATH, "macro donor")
+            validateDonor(donor)
+        end)
+        if ok then
+            return { ok = true, saved = 0, failed = 0, message = "Program-root macro donor preflight passed." }
+        end
+        if RECEIPT_PATH ~= "" then
+            local receipt = openReceipt()
+            pcall(writeFailure, receipt, 0, preflightError)
+            pcall(receipt.close, receipt)
+        end
+        return { ok = false, saved = 0, failed = 1, message = tostring(preflightError) }
+    end
+
     local donor = load(DONOR_PATH, "macro donor")
     validateDonor(donor)
-    if PREFLIGHT then
-        return { ok = true, saved = 0, failed = 0, message = "Program-root macro donor preflight passed." }
-    end
 
     local receipt = openReceipt()
     local saved = 0

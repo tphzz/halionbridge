@@ -27,6 +27,7 @@ struct PresetRemapRuntimeConfig
     std::string oldRoot;
     std::string newRoot;
     std::string pluginCode = "H7";
+    std::filesystem::path progressLogPath;
 };
 
 bool hasVstPresetExtension(const std::filesystem::path& path);

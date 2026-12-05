@@ -1,13 +1,18 @@
 #include "VstPresetMetadata.h"
 
+#include "Log.h"
 #include "PathUtils.h"
+#include "halionbridge/BuildInfo.h"
 
 #include <CLI/CLI.hpp>
 #include <juce_core/juce_core.h>
+#include <juce_cryptography/juce_cryptography.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -18,6 +23,8 @@
 #include <sstream>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <unordered_set>
 
 #if JUCE_WINDOWS
 #include <windows.h>
@@ -41,6 +48,17 @@ constexpr std::string_view kVstPresetExtension = ".vstpreset";
 constexpr std::size_t kVstPresetHeaderSize = 48;
 constexpr std::size_t kVstPresetListEntrySize = 20;
 constexpr std::int32_t kVstPresetFormatVersion = 1;
+constexpr auto kMetadataProgressLogInterval = std::chrono::seconds{2};
+constexpr std::size_t kMetadataMaxWorkerThreads = 8;
+
+std::size_t metadataWorkerCount(const std::size_t workItems)
+{
+    if (workItems <= 1)
+        return 1;
+    const auto hardware = static_cast<std::size_t>(std::thread::hardware_concurrency());
+    const auto bounded = std::clamp<std::size_t>(hardware == 0 ? 4 : hardware, 1, kMetadataMaxWorkerThreads);
+    return std::min(workItems, bounded);
+}
 
 struct CsvTable
 {
@@ -265,6 +283,7 @@ PresetScanResult scanVstPresetFiles(const std::filesystem::path& inputDirectory,
         return result;
     }
 
+    const auto normalizedRoot = normalizeLexicalRoot(inputDirectory);
     std::set<std::string> seenRelativePaths;
     const auto addFile = [&](const std::filesystem::directory_entry& entry)
     {
@@ -272,9 +291,8 @@ PresetScanResult scanVstPresetFiles(const std::filesystem::path& inputDirectory,
         if (!entry.is_regular_file(fileEc) || !hasVstPresetExtension(entry.path()))
             return;
 
-        std::error_code relativeEc;
-        auto relative = std::filesystem::relative(entry.path(), inputDirectory, relativeEc);
-        if (relativeEc || !isSafeRelativePath(relative))
+        auto relative = entry.path().lexically_relative(normalizedRoot).lexically_normal();
+        if (!isSafeRelativePath(relative))
         {
             result.errors.push_back("Could not derive a safe relative path for " + entry.path().string());
             return;
@@ -291,18 +309,36 @@ PresetScanResult scanVstPresetFiles(const std::filesystem::path& inputDirectory,
         result.files.push_back({entry.path(), relative, relativeText});
     };
 
+    log::info("Scanning input directory {} ({})...", inputDirectory.string(), recursive ? "recursive" : "top-level");
+    auto nextProgressLog = std::chrono::steady_clock::now() + kMetadataProgressLogInterval;
+    const auto maybeLogScanProgress = [&]()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextProgressLog)
+        {
+            log::info("Scanning input directory: {} .vstpreset file(s) found so far...", result.files.size());
+            nextProgressLog = now + kMetadataProgressLogInterval;
+        }
+    };
+
     if (recursive)
     {
-        for (std::filesystem::recursive_directory_iterator it(inputDirectory, std::filesystem::directory_options::skip_permission_denied,
+        for (std::filesystem::recursive_directory_iterator it(normalizedRoot, std::filesystem::directory_options::skip_permission_denied,
                                                               ec);
              !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+        {
             addFile(*it);
+            maybeLogScanProgress();
+        }
     }
     else
     {
-        for (std::filesystem::directory_iterator it(inputDirectory, std::filesystem::directory_options::skip_permission_denied, ec);
+        for (std::filesystem::directory_iterator it(normalizedRoot, std::filesystem::directory_options::skip_permission_denied, ec);
              !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+        {
             addFile(*it);
+            maybeLogScanProgress();
+        }
     }
 
     if (ec)
@@ -317,13 +353,13 @@ PresetScanResult scanVstPresetFiles(const std::filesystem::path& inputDirectory,
     return result;
 }
 
-std::uint32_t readU32(const std::vector<std::byte>& bytes, const std::size_t offset)
+std::uint32_t readU32(const std::span<const std::byte> bytes, const std::size_t offset)
 {
     return static_cast<std::uint32_t>(bytes[offset]) | (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U) |
            (static_cast<std::uint32_t>(bytes[offset + 2]) << 16U) | (static_cast<std::uint32_t>(bytes[offset + 3]) << 24U);
 }
 
-std::uint64_t readU64(const std::vector<std::byte>& bytes, const std::size_t offset)
+std::uint64_t readU64(const std::span<const std::byte> bytes, const std::size_t offset)
 {
     std::uint64_t value = 0;
     for (auto i = std::size_t{0}; i < 8; ++i)
@@ -388,58 +424,56 @@ bool readBinaryFile(const std::filesystem::path& path, std::vector<std::byte>& b
     return true;
 }
 
-bool parseVstPresetContainer(const std::filesystem::path& path, VstPresetContainer& container, std::string& error)
+bool parseVstPresetContainerBytes(const std::span<const std::byte> bytes, const std::filesystem::path& displayPath,
+                                  VstPresetContainer& container, std::string& error)
 {
-    if (!readBinaryFile(path, container.bytes, error))
-        return false;
-
-    if (container.bytes.size() < kVstPresetHeaderSize)
+    if (bytes.size() < kVstPresetHeaderSize)
     {
-        error = "Preset file is too small to contain a VST3 header: " + path.string();
+        error = "Preset file is too small to contain a VST3 header: " + displayPath.string();
         return false;
     }
 
-    const auto headerId = std::string(reinterpret_cast<const char*>(container.bytes.data()), 4);
+    const auto headerId = std::string(reinterpret_cast<const char*>(bytes.data()), 4);
     if (headerId != "VST3")
     {
-        error = "Preset file does not start with a VST3 header: " + path.string();
+        error = "Preset file does not start with a VST3 header: " + displayPath.string();
         return false;
     }
 
-    const auto version = readU32(container.bytes, 4);
+    const auto version = readU32(bytes, 4);
     if (version != kVstPresetFormatVersion)
     {
-        error = "Unsupported VSTPreset format version " + std::to_string(version) + " in " + path.string();
+        error = "Unsupported VSTPreset format version " + std::to_string(version) + " in " + displayPath.string();
         return false;
     }
 
-    container.classId.assign(reinterpret_cast<const char*>(container.bytes.data() + 8), 32);
-    const auto listOffset = readU64(container.bytes, 40);
-    if (!rangeFits(container.bytes.size(), listOffset, 8))
+    container.classId.assign(reinterpret_cast<const char*>(bytes.data() + 8), 32);
+    const auto listOffset = readU64(bytes, 40);
+    if (!rangeFits(bytes.size(), listOffset, 8))
     {
-        error = "Preset chunk list offset is outside the file: " + path.string();
+        error = "Preset chunk list offset is outside the file: " + displayPath.string();
         return false;
     }
 
     const auto listOffsetSize = static_cast<std::size_t>(listOffset);
-    const auto listId = std::string(reinterpret_cast<const char*>(container.bytes.data() + listOffsetSize), 4);
+    const auto listId = std::string(reinterpret_cast<const char*>(bytes.data() + listOffsetSize), 4);
     if (listId != "List")
     {
-        error = "Preset chunk list is missing or invalid: " + path.string();
+        error = "Preset chunk list is missing or invalid: " + displayPath.string();
         return false;
     }
 
-    const auto count = readU32(container.bytes, listOffsetSize + 4);
+    const auto count = readU32(bytes, listOffsetSize + 4);
     if (count > 128)
     {
-        error = "Preset chunk list contains too many entries: " + path.string();
+        error = "Preset chunk list contains too many entries: " + displayPath.string();
         return false;
     }
 
     const auto listBytes = static_cast<std::uint64_t>(8) + static_cast<std::uint64_t>(count) * kVstPresetListEntrySize;
-    if (!rangeFits(container.bytes.size(), listOffset, listBytes))
+    if (!rangeFits(bytes.size(), listOffset, listBytes))
     {
-        error = "Preset chunk list extends beyond the file: " + path.string();
+        error = "Preset chunk list extends beyond the file: " + displayPath.string();
         return false;
     }
 
@@ -450,19 +484,19 @@ bool parseVstPresetContainer(const std::filesystem::path& path, VstPresetContain
     {
         const auto entryOffset = listOffsetSize + 8 + static_cast<std::size_t>(i) * kVstPresetListEntrySize;
         ChunkEntry entry;
-        entry.id.assign(reinterpret_cast<const char*>(container.bytes.data() + entryOffset), 4);
-        entry.offset = readU64(container.bytes, entryOffset + 4);
-        entry.size = readU64(container.bytes, entryOffset + 12);
+        entry.id.assign(reinterpret_cast<const char*>(bytes.data() + entryOffset), 4);
+        entry.offset = readU64(bytes, entryOffset + 4);
+        entry.size = readU64(bytes, entryOffset + 12);
 
         if (entry.id == "List" || entry.id == "VST3")
         {
-            error = "Preset chunk list contains an invalid chunk id: " + path.string();
+            error = "Preset chunk list contains an invalid chunk id: " + displayPath.string();
             return false;
         }
 
-        if (!rangeFits(container.bytes.size(), entry.offset, entry.size))
+        if (!rangeFits(bytes.size(), entry.offset, entry.size))
         {
-            error = "Preset chunk " + entry.id + " extends beyond the file: " + path.string();
+            error = "Preset chunk " + entry.id + " extends beyond the file: " + displayPath.string();
             return false;
         }
 
@@ -470,11 +504,11 @@ bool parseVstPresetContainer(const std::filesystem::path& path, VstPresetContain
         {
             if (!seenInfoChunks.insert(entry.id).second)
             {
-                error = "Preset contains multiple Info metadata chunks: " + path.string();
+                error = "Preset contains multiple Info metadata chunks: " + displayPath.string();
                 return false;
             }
 
-            container.infoXml = std::string(reinterpret_cast<const char*>(container.bytes.data() + static_cast<std::size_t>(entry.offset)),
+            container.infoXml = std::string(reinterpret_cast<const char*>(bytes.data() + static_cast<std::size_t>(entry.offset)),
                                             static_cast<std::size_t>(entry.size));
         }
 
@@ -482,6 +516,14 @@ bool parseVstPresetContainer(const std::filesystem::path& path, VstPresetContain
     }
 
     return true;
+}
+
+bool parseVstPresetContainer(const std::filesystem::path& path, VstPresetContainer& container, std::string& error)
+{
+    if (!readBinaryFile(path, container.bytes, error))
+        return false;
+
+    return parseVstPresetContainerBytes(container.bytes, path, container, error);
 }
 
 std::unique_ptr<juce::XmlElement> makeEmptyMetaInfoXml()
@@ -592,17 +634,30 @@ bool updateMetadataXml(const std::optional<std::string>& originalXml, const std:
     return true;
 }
 
-bool writeBinaryFileAtomically(const std::filesystem::path& destination, const std::vector<std::byte>& bytes, std::string& error)
+bool writeBinaryFileAtomically(const std::filesystem::path& destination, const std::vector<std::byte>& bytes, std::string& error,
+                               const bool ensureParentDirectory = true)
 {
     std::error_code ec;
-    std::filesystem::create_directories(destination.parent_path(), ec);
-    if (ec)
+#if JUCE_WINDOWS
+    const auto filesystemDestination = toFilesystemAccessPath(destination);
+#else
+    const auto& filesystemDestination = destination;
+#endif
+    if (ensureParentDirectory)
     {
-        error = "Could not create output directory " + destination.parent_path().string() + ": " + ec.message();
-        return false;
+        const auto parent = destination.parent_path();
+        if (!parent.empty())
+        {
+            std::filesystem::create_directories(toFilesystemAccessPath(parent), ec);
+            if (ec)
+            {
+                error = "Could not create output directory " + parent.string() + ": " + ec.message();
+                return false;
+            }
+        }
     }
 
-    if (std::filesystem::exists(destination, ec))
+    if (std::filesystem::exists(filesystemDestination, ec))
     {
         error = "Refusing to overwrite existing output preset: " + destination.string();
         return false;
@@ -614,11 +669,16 @@ bool writeBinaryFileAtomically(const std::filesystem::path& destination, const s
     }
 
     const auto temporary = destination.parent_path() / (destination.filename().string() + ".halionbridge.tmp");
-    std::filesystem::remove(temporary, ec);
+#if JUCE_WINDOWS
+    const auto filesystemTemporary = toFilesystemAccessPath(temporary);
+#else
+    const auto& filesystemTemporary = temporary;
+#endif
+    std::filesystem::remove(filesystemTemporary, ec);
     ec.clear();
 
     {
-        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+        std::ofstream stream(filesystemTemporary, std::ios::binary | std::ios::trunc);
         if (!stream)
         {
             error = "Could not create temporary output preset: " + temporary.string();
@@ -629,23 +689,24 @@ bool writeBinaryFileAtomically(const std::filesystem::path& destination, const s
         if (!stream)
         {
             error = "Could not write temporary output preset: " + temporary.string();
-            std::filesystem::remove(temporary, ec);
+            std::filesystem::remove(filesystemTemporary, ec);
             return false;
         }
     }
 
-    std::filesystem::rename(temporary, destination, ec);
+    std::filesystem::rename(filesystemTemporary, filesystemDestination, ec);
     if (ec)
     {
         error = "Could not move temporary preset into place at " + destination.string() + ": " + ec.message();
-        std::filesystem::remove(temporary, ec);
+        std::filesystem::remove(filesystemTemporary, ec);
         return false;
     }
 
     return true;
 }
 
-bool replaceBinaryFileAtomically(const std::filesystem::path& destination, const std::vector<std::byte>& bytes, std::string& error)
+bool publishBinaryFileAtomically(const std::filesystem::path& destination, const std::vector<std::byte>& bytes, const bool requireExisting,
+                                 const bool allowOverwrite, std::string& error)
 {
     auto filesystemError = std::error_code{};
 #if JUCE_WINDOWS
@@ -654,10 +715,29 @@ bool replaceBinaryFileAtomically(const std::filesystem::path& destination, const
     const auto& filesystemDestination = destination;
 #endif
     const auto destinationStatus = std::filesystem::symlink_status(filesystemDestination, filesystemError);
-    if (filesystemError || std::filesystem::is_symlink(destinationStatus) || !std::filesystem::is_regular_file(destinationStatus))
+    const auto destinationMissing = destinationStatus.type() == std::filesystem::file_type::not_found ||
+                                    filesystemError == std::make_error_code(std::errc::no_such_file_or_directory);
+    if (destinationMissing)
     {
-        error = "Transformed preset is missing, not regular, or symlinked: " + destination.string();
-        return false;
+        filesystemError.clear();
+        if (requireExisting)
+        {
+            error = "Transformed preset is missing, not regular, or symlinked: " + destination.string();
+            return false;
+        }
+    }
+    else
+    {
+        if (filesystemError || std::filesystem::is_symlink(destinationStatus) || !std::filesystem::is_regular_file(destinationStatus))
+        {
+            error = "Destination preset is not a regular non-symlink file: " + destination.string();
+            return false;
+        }
+        if (!allowOverwrite)
+        {
+            error = "Refusing to overwrite existing preset: " + destination.string();
+            return false;
+        }
     }
 
     const auto temporary = makeVstPresetInfoReplacementTemporaryPath(destination);
@@ -667,7 +747,9 @@ bool replaceBinaryFileAtomically(const std::filesystem::path& destination, const
     const auto& filesystemTemporary = temporary;
 #endif
     const auto temporaryStatus = std::filesystem::symlink_status(filesystemTemporary, filesystemError);
-    if (temporaryStatus.type() != std::filesystem::file_type::not_found)
+    const auto temporaryMissing = temporaryStatus.type() == std::filesystem::file_type::not_found ||
+                                  filesystemError == std::make_error_code(std::errc::no_such_file_or_directory);
+    if (!temporaryMissing)
     {
         if (filesystemError || std::filesystem::is_symlink(temporaryStatus) || !std::filesystem::is_regular_file(temporaryStatus) ||
             !std::filesystem::remove(filesystemTemporary, filesystemError) || filesystemError)
@@ -697,8 +779,10 @@ bool replaceBinaryFileAtomically(const std::filesystem::path& destination, const
     }
 
 #if JUCE_WINDOWS
-    const auto replaced =
-        ReplaceFileW(filesystemDestination.c_str(), filesystemTemporary.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr);
+    const auto replaced = destinationMissing
+                              ? MoveFileExW(filesystemTemporary.c_str(), filesystemDestination.c_str(), MOVEFILE_WRITE_THROUGH)
+                              : ReplaceFileW(filesystemDestination.c_str(), filesystemTemporary.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH,
+                                             nullptr, nullptr);
     if (!replaced)
         filesystemError = std::error_code(static_cast<int>(GetLastError()), std::system_category());
 #else
@@ -706,12 +790,17 @@ bool replaceBinaryFileAtomically(const std::filesystem::path& destination, const
 #endif
     if (filesystemError)
     {
-        error = "Could not replace transformed preset " + destination.string() + ": " + filesystemError.message();
+        error = "Could not publish preset " + destination.string() + ": " + filesystemError.message();
         auto cleanupError = std::error_code{};
         std::filesystem::remove(filesystemTemporary, cleanupError);
         return false;
     }
     return true;
+}
+
+bool replaceBinaryFileAtomically(const std::filesystem::path& destination, const std::vector<std::byte>& bytes, std::string& error)
+{
+    return publishBinaryFileAtomically(destination, bytes, true, true, error);
 }
 
 std::vector<std::byte> rebuildPresetWithInfoChunk(const VstPresetContainer& container, const std::optional<std::string>& infoXml)
@@ -766,7 +855,8 @@ std::vector<std::byte> rebuildPresetWithInfoChunk(const VstPresetContainer& cont
 }
 
 bool rewritePresetMetadata(const std::filesystem::path& source, const std::filesystem::path& destination,
-                           const std::unordered_map<std::string, std::string>& updates, std::string& error)
+                           const std::unordered_map<std::string, std::string>& updates, std::string& error,
+                           const bool ensureParentDirectory = true)
 {
     VstPresetContainer container;
     if (!parseVstPresetContainer(source, container, error))
@@ -780,7 +870,7 @@ bool rewritePresetMetadata(const std::filesystem::path& source, const std::files
     }
 
     const auto outputBytes = rebuildPresetWithInfoChunk(container, std::optional<std::string>{std::move(updatedXml)});
-    return writeBinaryFileAtomically(destination, outputBytes, error);
+    return writeBinaryFileAtomically(destination, outputBytes, error, ensureParentDirectory);
 }
 
 bool writeTextFileAtomically(const std::filesystem::path& destination, const std::string& text, const bool overwrite, std::string& error)
@@ -1076,36 +1166,81 @@ std::optional<std::filesystem::path> makeOutputRelativePath(const std::filesyste
 
 int runExportCommand(const VstPresetMetadataOptions& options, std::vector<CliDiagnostic>& diagnostics)
 {
+    log::info("Starting halionbridge VSTPreset metadata export {}...", getBuildInfo().versionString);
+
     const auto scan = scanVstPresetFiles(options.inputDirectory, options.recursive);
     for (const auto& error : scan.errors)
         addError(diagnostics, error);
     if (!diagnostics.empty())
         return 1;
 
-    std::vector<VstPresetMetadataRecord> records;
-    for (const auto& file : scan.files)
+    const auto totalFiles = scan.files.size();
+    log::info("Found {} .vstpreset file(s). Reading preset metadata...", totalFiles);
+
+    std::vector<VstPresetMetadataRecord> records(totalFiles);
+    std::vector<std::string> fileErrors(totalFiles);
+    std::atomic<std::size_t> nextIndex{0};
+    std::atomic<std::size_t> completedCount{0};
+
+    const auto workerCount = metadataWorkerCount(totalFiles);
+    auto workerBody = [&]()
     {
-        VstPresetContainer container;
-        std::string error;
-        if (!parseVstPresetContainer(file.sourcePath, container, error))
+        for (;;)
         {
-            addError(diagnostics, error);
-            continue;
-        }
+            const auto index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+            if (index >= totalFiles)
+                break;
 
-        auto metadata = extractMetadataFields(container.infoXml, error);
-        if (!error.empty())
+            const auto& file = scan.files[index];
+            VstPresetContainer container;
+            std::string error;
+            if (!parseVstPresetContainer(file.sourcePath, container, error))
+            {
+                fileErrors[index] = std::move(error);
+            }
+            else
+            {
+                auto metadata = extractMetadataFields(container.infoXml, error);
+                if (!error.empty())
+                    fileErrors[index] = error + " File: " + file.sourcePath.string();
+                else
+                    records[index] = {file.relativePathText, genericPathString(file.relativePath.stem()), std::move(metadata)};
+            }
+
+            completedCount.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (std::size_t w = 0; w < workerCount; ++w)
+        workers.emplace_back(workerBody);
+
+    auto nextProgressLog = std::chrono::steady_clock::now() + kMetadataProgressLogInterval;
+    while (completedCount.load(std::memory_order_relaxed) < totalFiles)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextProgressLog)
         {
-            addError(diagnostics, error + " File: " + file.sourcePath.string());
-            continue;
+            const auto done = completedCount.load(std::memory_order_relaxed);
+            const auto percent = totalFiles == 0 ? 100 : static_cast<int>((done * 100) / totalFiles);
+            log::info("Reading preset metadata: {}/{} ({}%)...", done, totalFiles, percent);
+            nextProgressLog = now + kMetadataProgressLogInterval;
         }
-
-        records.push_back({file.relativePathText, genericPathString(file.relativePath.stem()), std::move(metadata)});
     }
+
+    for (auto& worker : workers)
+        worker.join();
+
+    for (auto& fileError : fileErrors)
+        if (!fileError.empty())
+            addError(diagnostics, fileError);
 
     if (!diagnostics.empty())
         return 1;
 
+    log::info("Writing metadata CSV for {} preset(s) to {}...", records.size(), options.metadataCsv.string());
     std::string error;
     if (!writeTextFileAtomically(options.metadataCsv, writeVstPresetMetadataCsv(records), options.overwrite, error))
     {
@@ -1120,6 +1255,8 @@ int runExportCommand(const VstPresetMetadataOptions& options, std::vector<CliDia
 
 int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiagnostic>& diagnostics)
 {
+    log::info("Starting halionbridge VSTPreset metadata apply {}...", getBuildInfo().versionString);
+
     if (!options.outputDirectory)
     {
         addError(diagnostics, "vstpreset-metadata apply requires --output-directory.");
@@ -1146,6 +1283,8 @@ int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiag
     if (!diagnostics.empty())
         return 1;
 
+    log::info("Found {} .vstpreset file(s). Reading and validating metadata CSV {}...", scan.files.size(), options.metadataCsv.string());
+
     std::string csvText;
     std::string error;
     if (!readTextFile(options.metadataCsv, csvText, error))
@@ -1161,9 +1300,12 @@ int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiag
     if (!diagnostics.empty())
         return 1;
 
-    std::map<std::string, VstPresetMetadataRecord> recordsByPath;
-    std::map<std::string, std::filesystem::path> outputRelativePathsByInput;
-    std::set<std::string> seenOutputRelativePaths;
+    std::unordered_map<std::string, VstPresetMetadataRecord> recordsByPath;
+    recordsByPath.reserve(records.size());
+    std::unordered_map<std::string, std::filesystem::path> outputRelativePathsByInput;
+    outputRelativePathsByInput.reserve(records.size());
+    std::unordered_set<std::string> seenOutputRelativePaths;
+    seenOutputRelativePaths.reserve(records.size());
     for (auto& record : records)
     {
         std::string pathError;
@@ -1198,7 +1340,8 @@ int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiag
             addError(diagnostics, "Metadata CSV contains duplicate filename_path after case normalization: " + normalized);
     }
 
-    std::set<std::string> scannedKeys;
+    std::unordered_set<std::string> scannedKeys;
+    scannedKeys.reserve(scan.files.size());
     for (const auto& file : scan.files)
     {
         const auto key = toLowerAscii(file.relativePathText);
@@ -1214,19 +1357,85 @@ int runApplyCommand(const VstPresetMetadataOptions& options, std::vector<CliDiag
     if (!diagnostics.empty())
         return 1;
 
-    for (const auto& file : scan.files)
+    const auto totalFiles = scan.files.size();
+    log::info("Validated {} CSV row(s) against {} preset(s). Preparing output directories...", recordsByPath.size(), totalFiles);
+
+    std::vector<std::filesystem::path> destinations(totalFiles);
+    std::vector<const VstPresetMetadataRecord*> matchedRecords(totalFiles, nullptr);
+    std::unordered_set<std::string> createdParentDirs;
+    for (std::size_t i = 0; i < totalFiles; ++i)
     {
-        const auto key = toLowerAscii(file.relativePathText);
-        const auto& record = recordsByPath.at(key);
-        const auto destination = *options.outputDirectory / outputRelativePathsByInput.at(key);
-        if (!rewritePresetMetadata(file.sourcePath, destination, record.metadata, error))
-            addError(diagnostics, error);
+        const auto key = toLowerAscii(scan.files[i].relativePathText);
+        matchedRecords[i] = &recordsByPath.at(key);
+        destinations[i] = *options.outputDirectory / outputRelativePathsByInput.at(key);
+
+        const auto parent = destinations[i].parent_path();
+        if (!parent.empty() && createdParentDirs.insert(toLowerAscii(genericPathString(parent))).second)
+        {
+            std::error_code dirError;
+            std::filesystem::create_directories(toFilesystemAccessPath(parent), dirError);
+            if (dirError)
+            {
+                addError(diagnostics, "Could not create output directory " + parent.string() + ": " + dirError.message());
+                return 1;
+            }
+        }
     }
+
+    log::info("Applying metadata to {} .vstpreset file(s)...", totalFiles);
+
+    std::vector<std::string> fileErrors(totalFiles);
+    std::atomic<std::size_t> nextIndex{0};
+    std::atomic<std::size_t> completedCount{0};
+
+    const auto workerCount = metadataWorkerCount(totalFiles);
+    auto workerBody = [&]()
+    {
+        for (;;)
+        {
+            const auto index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+            if (index >= totalFiles)
+                break;
+
+            std::string fileError;
+            if (!rewritePresetMetadata(scan.files[index].sourcePath, destinations[index], matchedRecords[index]->metadata, fileError,
+                                       false))
+                fileErrors[index] = std::move(fileError);
+
+            completedCount.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (std::size_t w = 0; w < workerCount; ++w)
+        workers.emplace_back(workerBody);
+
+    auto nextProgressLog = std::chrono::steady_clock::now() + kMetadataProgressLogInterval;
+    while (completedCount.load(std::memory_order_relaxed) < totalFiles)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextProgressLog)
+        {
+            const auto done = completedCount.load(std::memory_order_relaxed);
+            const auto percent = totalFiles == 0 ? 100 : static_cast<int>((done * 100) / totalFiles);
+            log::info("Applying metadata: {}/{} ({}%)...", done, totalFiles, percent);
+            nextProgressLog = now + kMetadataProgressLogInterval;
+        }
+    }
+
+    for (auto& worker : workers)
+        worker.join();
+
+    for (auto& fileError : fileErrors)
+        if (!fileError.empty())
+            addError(diagnostics, fileError);
 
     if (!diagnostics.empty())
         return 1;
 
-    addInfo(diagnostics, "Applied metadata to " + std::to_string(scan.files.size()) + " .vstpreset file(s) under " +
+    addInfo(diagnostics, "Applied metadata to " + std::to_string(totalFiles) + " .vstpreset file(s) under " +
                              pathStringUtf8(*options.outputDirectory) + ".");
     return 0;
 }
@@ -1238,6 +1447,12 @@ std::filesystem::path makeVstPresetInfoReplacementTemporaryPath(const std::files
     auto result = destination;
     result += ".halionbridge-info.tmp";
     return result;
+}
+
+bool validateVstPresetContainerBytes(const std::span<const std::byte> bytes, const std::filesystem::path& displayPath, std::string& error)
+{
+    auto container = VstPresetContainer{};
+    return parseVstPresetContainerBytes(bytes, displayPath, container, error);
 }
 
 bool readVstPresetInfoChunk(const std::filesystem::path& preset, std::optional<std::string>& info, std::string& error)
@@ -1272,6 +1487,36 @@ bool restoreVstPresetInfoChunk(const std::filesystem::path& sourcePreset, const 
         error = "Transformed preset metadata verification failed: " + transformedPreset.string();
         return false;
     }
+    return true;
+}
+
+bool publishVstPresetWithRestoredInfoChunk(const std::filesystem::path& sourcePreset, const std::filesystem::path& transformedPreset,
+                                           const std::filesystem::path& destinationPreset, const bool allowOverwrite,
+                                           std::string& outputSha256, std::string& error)
+{
+    outputSha256.clear();
+    auto source = VstPresetContainer{};
+    if (!parseVstPresetContainer(sourcePreset, source, error))
+        return false;
+
+    auto transformed = VstPresetContainer{};
+    if (!parseVstPresetContainer(transformedPreset, transformed, error))
+        return false;
+
+    const auto bytes = rebuildPresetWithInfoChunk(transformed, source.infoXml);
+    auto verification = VstPresetContainer{};
+    if (!parseVstPresetContainerBytes(bytes, destinationPreset, verification, error))
+        return false;
+    if (verification.infoXml != source.infoXml)
+    {
+        error = "Transformed preset metadata verification failed: " + destinationPreset.string();
+        return false;
+    }
+
+    if (!publishBinaryFileAtomically(destinationPreset, bytes, false, allowOverwrite, error))
+        return false;
+
+    outputSha256 = juce::SHA256(bytes.data(), bytes.size()).toHexString().toStdString();
     return true;
 }
 

@@ -877,11 +877,15 @@ SfzFileSearchResult findSfzFiles(const std::filesystem::path& sourceDirectory, c
         collectSfzFiles(iterator, std::filesystem::directory_iterator{}, context, result.files, result.diagnostics);
     }
 
+    auto normalizedSourceDirectory = sourceDirectory.lexically_normal();
+    while (normalizedSourceDirectory.filename().empty() && normalizedSourceDirectory.has_parent_path() &&
+           normalizedSourceDirectory != normalizedSourceDirectory.root_path())
+        normalizedSourceDirectory = normalizedSourceDirectory.parent_path();
     std::sort(result.files.begin(), result.files.end(),
-              [&sourceDirectory](const std::filesystem::path& lhs, const std::filesystem::path& rhs)
+              [&normalizedSourceDirectory](const std::filesystem::path& lhs, const std::filesystem::path& rhs)
               {
-                  const auto lhsRelative = std::filesystem::relative(lhs, sourceDirectory).generic_string();
-                  const auto rhsRelative = std::filesystem::relative(rhs, sourceDirectory).generic_string();
+                  const auto lhsRelative = lhs.lexically_normal().lexically_relative(normalizedSourceDirectory).generic_string();
+                  const auto rhsRelative = rhs.lexically_normal().lexically_relative(normalizedSourceDirectory).generic_string();
                   return lhsRelative < rhsRelative;
               });
     return result;

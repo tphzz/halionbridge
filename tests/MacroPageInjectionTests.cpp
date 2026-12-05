@@ -65,6 +65,28 @@ class MacroPageInjectionTests final : public juce::UnitTest
                 expect(parsed.options->forceScan);
             }
 
+            const auto overwriteArgs =
+                std::vector<std::string>{"--input-directory",  input.getFullPathName().toStdString(),
+                                         "--output-directory", root.getChildFile("output").getFullPathName().toStdString(),
+                                         "--donor-preset",     donor.getFullPathName().toStdString(),
+                                         "--overwrite"};
+            const auto parsedOverwrite = halionbridge::detail::parseVstPresetMacroPageInjectionOptionsDetailed(overwriteArgs);
+            expect(parsedOverwrite.options.has_value());
+            if (parsedOverwrite.options)
+            {
+                expect(parsedOverwrite.options->overwrite);
+                expect(!parsedOverwrite.options->resume);
+            }
+
+            const auto conflictingArgs =
+                std::vector<std::string>{"--input-directory",  input.getFullPathName().toStdString(),
+                                         "--output-directory", root.getChildFile("output").getFullPathName().toStdString(),
+                                         "--donor-preset",     donor.getFullPathName().toStdString(),
+                                         "--resume",           "--overwrite"};
+            const auto conflicting = halionbridge::detail::parseVstPresetMacroPageInjectionOptionsDetailed(conflictingArgs);
+            expect(!conflicting.options.has_value());
+            expect(conflicting.errorKind == halionbridge::detail::CliParseErrorKind::syntax);
+
             root.deleteRecursively();
         }
 
@@ -108,9 +130,20 @@ class MacroPageInjectionTests final : public juce::UnitTest
             expectEquals(static_cast<int>(flat.files.size()), 2);
             const auto recursive = halionbridge::detail::collectMacroPageInjectionFiles(halionbridge::detail::toStdPath(root), true);
             expect(recursive.errors.empty());
+            expect(!recursive.stopped);
             expectEquals(static_cast<int>(recursive.files.size()), 3);
             if (recursive.files.size() == 3)
                 expectEquals(recursive.files[1].relativePath.generic_string(), std::string("nested/Beta.vstpreset"));
+
+            const auto trailingSlashPath = std::filesystem::path(halionbridge::detail::toStdPath(root).string() + "/");
+            const auto trailingSlash = halionbridge::detail::collectMacroPageInjectionFiles(trailingSlashPath, true);
+            expect(trailingSlash.errors.empty());
+            expectEquals(static_cast<int>(trailingSlash.files.size()), 3);
+
+            const auto stopped =
+                halionbridge::detail::collectMacroPageInjectionFiles(halionbridge::detail::toStdPath(root), true, {}, [] { return true; });
+            expect(stopped.stopped);
+            expect(stopped.errors.empty());
 
             root.deleteRecursively();
         }
@@ -291,16 +324,21 @@ class MacroPageInjectionTests final : public juce::UnitTest
         }
 #endif
 
-        beginTest("Manifest and completion journal enforce resumable identity");
+        beginTest("Resume paths, manifest fast-checks, and completion journal enforce resumable identity");
         {
             auto root = makeTempRoot("resume");
-            const auto paths =
-                halionbridge::detail::makeMacroPageInjectionWorkPaths(halionbridge::detail::toStdPath(root.getChildFile("published")));
-            expectEquals(paths.root.filename().string(), std::string("published.halionbridge-macro-page-work"));
+            const auto stateRoot = halionbridge::detail::toStdPath(root.getChildFile("state"));
+            const auto outputDir = halionbridge::detail::toStdPath(root.getChildFile("published"));
+            const auto paths = halionbridge::detail::makeMacroPageInjectionResumePaths(outputDir, stateRoot);
+            expect(paths.stateRoot == stateRoot.lexically_normal());
+            expect(paths.root.parent_path() == stateRoot.lexically_normal());
+            expectEquals(static_cast<int>(paths.root.filename().string().size()), 64);
+            expect(paths == halionbridge::detail::makeMacroPageInjectionResumePaths(outputDir, stateRoot));
+            expect(!root.getChildFile("published.halionbridge-macro-page-work").exists());
 
             const auto manifest = halionbridge::detail::MacroPageInjectionManifest{
                 halionbridge::detail::toStdPath(root.getChildFile("input")),
-                halionbridge::detail::toStdPath(root.getChildFile("published")),
+                outputDir,
                 halionbridge::detail::toStdPath(root.getChildFile("macro.vstpreset")),
                 "donor-hash",
                 true,
@@ -312,6 +350,19 @@ class MacroPageInjectionTests final : public juce::UnitTest
                        .contains("\"transformation_revision\": 2"));
             auto loaded = halionbridge::detail::MacroPageInjectionManifest{};
             expect(halionbridge::detail::readMacroPageInjectionManifest(paths.manifest, loaded, error), error);
+            expect(halionbridge::detail::macroPageInjectionManifestHeaderMatches(loaded, manifest.inputDirectory, manifest.outputDirectory,
+                                                                                 manifest.donorPreset, manifest.donorSha256,
+                                                                                 manifest.recursive, error),
+                   error);
+            expect(!halionbridge::detail::macroPageInjectionManifestHeaderMatches(loaded, manifest.inputDirectory, manifest.outputDirectory,
+                                                                                  manifest.donorPreset, "other-donor-hash",
+                                                                                  manifest.recursive, error));
+            const auto matchingFiles = std::vector<halionbridge::detail::MacroPageInjectionFile>{
+                {manifest.inputDirectory / "A.vstpreset", std::filesystem::path("A.vstpreset")},
+                {manifest.inputDirectory / "nested/B.vstpreset", std::filesystem::path("nested/B.vstpreset")}};
+            expect(halionbridge::detail::macroPageInjectionManifestFileListMatches(loaded, matchingFiles, error), error);
+            const auto shortFiles = std::vector<halionbridge::detail::MacroPageInjectionFile>{matchingFiles.front()};
+            expect(!halionbridge::detail::macroPageInjectionManifestFileListMatches(loaded, shortFiles, error));
             expect(halionbridge::detail::macroPageInjectionManifestsMatch(manifest, loaded, error), error);
             loaded.donorSha256 = "changed";
             expect(!halionbridge::detail::macroPageInjectionManifestsMatch(manifest, loaded, error));
@@ -339,20 +390,35 @@ class MacroPageInjectionTests final : public juce::UnitTest
             journal = halionbridge::detail::readMacroPageInjectionCompletions(paths.completionJournal, 2);
             expect(journal.errors.empty());
             expectEquals(static_cast<int>(journal.records.size()), 2);
+
+            expect(!halionbridge::detail::cleanupMacroPageDirectory(paths.root, halionbridge::detail::toStdPath(root), error));
+            expect(halionbridge::detail::cleanupMacroPageDirectory(paths.root, paths.stateRoot, error), error);
+            expect(!juce::File(halionbridge::detail::toJuceString(paths.root)).exists());
             root.deleteRecursively();
         }
 
-        beginTest("SHA-256 and replaceable runtime files are deterministic");
+        beginTest("Single-read preset validation, SHA-256, and replaceable runtime files are deterministic");
         {
             auto root = makeTempRoot("runtime");
             const auto source = halionbridge::detail::toStdPath(root.getChildFile("source.vstpreset"));
+            const auto validPreset = root.getChildFile("valid.vstpreset");
             const auto runtime = halionbridge::detail::toStdPath(root.getChildFile("runtime.lua"));
             expect(root.getChildFile("source.vstpreset").replaceWithText("abc"));
+            expect(writePreset(validPreset, "state", "<MetaInfo/>"));
             auto error = std::string{};
             const auto hash = halionbridge::detail::sha256MacroPageInjectionFile(source, error);
             expect(hash.has_value(), error);
             if (hash)
                 expectEquals(*hash, std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+            expect(!halionbridge::detail::validateAndHashMacroPagePresetFile(source, error).has_value());
+            const auto validPresetPath = halionbridge::detail::toStdPath(validPreset);
+            const auto singleReadHash = halionbridge::detail::validateAndHashMacroPagePresetFile(validPresetPath, error);
+            const auto directHash = halionbridge::detail::sha256MacroPageInjectionFile(validPresetPath, error);
+            expect(singleReadHash.has_value(), error);
+            expect(directHash.has_value(), error);
+            if (singleReadHash && directHash)
+                expectEquals(*singleReadHash, *directHash);
+
             expect(halionbridge::detail::writeMacroPageInjectionRuntimeFile(runtime, "first\n", error), error);
             expect(halionbridge::detail::writeMacroPageInjectionRuntimeFile(runtime, "second\n", error), error);
             expectEquals(root.getChildFile("runtime.lua").loadFileAsString().toStdString(), std::string("second\n"));
@@ -363,7 +429,7 @@ class MacroPageInjectionTests final : public juce::UnitTest
             root.deleteRecursively();
         }
 
-        beginTest("Bridge rejects overlapping or existing output paths before HALion starts");
+        beginTest("Bridge enforces overlap, collision, overwrite, and empty existing output rules before HALion starts");
         {
             auto root = makeTempRoot("preflight_paths");
             const auto input = root.getChildFile("input");
@@ -376,48 +442,107 @@ class MacroPageInjectionTests final : public juce::UnitTest
             auto options = halionbridge::VstPresetMacroPageInjectionOptions{};
             options.inputDirectory = halionbridge::detail::toStdPath(input);
             options.donorPreset = halionbridge::detail::toStdPath(donor);
+            options.pluginPathOverride = halionbridge::detail::toStdPath(root.getChildFile("missing-plugin.vst3"));
             options.outputDirectory = halionbridge::detail::toStdPath(input.getChildFile("nested-output"));
             halionbridge::Bridge bridge;
             expect(bridge.injectMacroPageDetailed(options) == halionbridge::RunResult::invalidOptions);
 
-            const auto existingOutput = root.getChildFile("existing-output");
-            expect(existingOutput.createDirectory());
-            options.outputDirectory = halionbridge::detail::toStdPath(existingOutput);
+            const auto existingEmptyOutput = root.getChildFile("existing-empty-output");
+            expect(existingEmptyOutput.createDirectory());
+            options.outputDirectory = halionbridge::detail::toStdPath(existingEmptyOutput);
+            expect(bridge.injectMacroPageDetailed(options) != halionbridge::RunResult::invalidOptions);
+            expect(!root.getChildFile("existing-empty-output.halionbridge-macro-page-work").exists());
+
+            const auto existingNonColliding = root.getChildFile("existing-non-colliding");
+            expect(existingNonColliding.createDirectory());
+            expect(existingNonColliding.getChildFile("README.txt").replaceWithText("keep"));
+            options.outputDirectory = halionbridge::detail::toStdPath(existingNonColliding);
+            expect(bridge.injectMacroPageDetailed(options) != halionbridge::RunResult::invalidOptions);
+
+            const auto existingColliding = root.getChildFile("existing-colliding");
+            expect(existingColliding.createDirectory());
+            expect(writePreset(existingColliding.getChildFile("source.vstpreset"), "old", "<MetaInfo/>"));
+            options.outputDirectory = halionbridge::detail::toStdPath(existingColliding);
+            options.overwrite = false;
+            expect(bridge.injectMacroPageDetailed(options) == halionbridge::RunResult::invalidOptions);
+
+            options.overwrite = true;
+            expect(bridge.injectMacroPageDetailed(options) != halionbridge::RunResult::invalidOptions);
+
+            options.resume = true;
+            expect(bridge.injectMacroPageDetailed(options) == halionbridge::RunResult::invalidOptions);
+            options.overwrite = false;
             expect(bridge.injectMacroPageDetailed(options) == halionbridge::RunResult::invalidOptions);
             root.deleteRecursively();
         }
 
-        beginTest("Staged output publishes by directory rename without merging");
+        beginTest("Per-preset publish restores exact Info metadata and respects overwrite policy");
         {
             auto root = makeTempRoot("publish");
-            const auto output = halionbridge::detail::toStdPath(root.getChildFile("published"));
-            const auto paths = halionbridge::detail::makeMacroPageInjectionWorkPaths(output);
-            expect(juce::File(halionbridge::detail::toJuceString(paths.presets)).getChildFile("nested").createDirectory());
-            expect(juce::File(halionbridge::detail::toJuceString(paths.presets))
-                       .getChildFile("nested")
-                       .getChildFile("voice.vstpreset")
-                       .replaceWithText("preset"));
+            const auto tempRoot = halionbridge::detail::toStdPath(root.getChildFile("temp"));
+            const auto tempPaths = halionbridge::detail::makeMacroPageInjectionTempPaths(tempRoot);
+            expect(juce::File(halionbridge::detail::toJuceString(tempPaths.presets)).createDirectory());
+
+            const auto source = root.getChildFile("source.vstpreset");
+            const auto staged = juce::File(halionbridge::detail::toJuceString(tempPaths.presets)).getChildFile("voice.vstpreset");
+            const auto outputDir = root.getChildFile("published");
+            expect(outputDir.createDirectory());
+            const auto destination = outputDir.getChildFile("voice.vstpreset");
+            const auto sourceInfo = std::string("<MetaInfo data=\"source &amp; exact\"/>\r\n");
+            expect(writePreset(source, "source-state", sourceInfo));
+            expect(writePreset(staged, "transformed-state", "<MetaInfo data=\"generated\"/>"));
+
+            auto outputHash = std::string{};
             auto error = std::string{};
-            expect(halionbridge::detail::publishMacroPageInjectionPresets(paths, output, error), error);
-            expect(root.getChildFile("published").getChildFile("nested").getChildFile("voice.vstpreset").existsAsFile());
-            expect(!halionbridge::detail::publishMacroPageInjectionPresets(paths, output, error));
-            expect(halionbridge::detail::cleanupMacroPageInjectionWorkDirectory(paths, output, error), error);
+            expect(halionbridge::detail::publishVstPresetWithRestoredInfoChunk(
+                       halionbridge::detail::toStdPath(source), halionbridge::detail::toStdPath(staged),
+                       halionbridge::detail::toStdPath(destination), false, outputHash, error),
+                   error);
+            expect(destination.existsAsFile());
+            const auto diskHash =
+                halionbridge::detail::validateAndHashMacroPagePresetFile(halionbridge::detail::toStdPath(destination), error);
+            expect(diskHash.has_value(), error);
+            if (diskHash)
+                expectEquals(outputHash, *diskHash);
+            auto info = std::optional<std::string>{};
+            expect(halionbridge::detail::readVstPresetInfoChunk(halionbridge::detail::toStdPath(destination), info, error), error);
+            expect(info.has_value());
+            if (info)
+                expectEquals(*info, sourceInfo);
+
+            expect(!halionbridge::detail::publishVstPresetWithRestoredInfoChunk(
+                halionbridge::detail::toStdPath(source), halionbridge::detail::toStdPath(staged),
+                halionbridge::detail::toStdPath(destination), false, outputHash, error));
+
+            expect(writePreset(staged, "transformed-state-2", "<MetaInfo data=\"generated-2\"/>"));
+            expect(halionbridge::detail::publishVstPresetWithRestoredInfoChunk(
+                       halionbridge::detail::toStdPath(source), halionbridge::detail::toStdPath(staged),
+                       halionbridge::detail::toStdPath(destination), true, outputHash, error),
+                   error);
+            const auto replacedHash =
+                halionbridge::detail::validateAndHashMacroPagePresetFile(halionbridge::detail::toStdPath(destination), error);
+            expect(replacedHash.has_value(), error);
+            if (replacedHash)
+                expectEquals(outputHash, *replacedHash);
+
+            expect(halionbridge::detail::cleanupMacroPageDirectory(tempPaths.root, tempRoot, error), error);
+            expect(!juce::File(halionbridge::detail::toJuceString(tempPaths.root)).exists());
             root.deleteRecursively();
         }
 
         beginTest("Incomplete staged preset cleanup removes metadata sidecars");
         {
             auto root = makeTempRoot("sidecar_cleanup");
-            const auto output = halionbridge::detail::toStdPath(root.getChildFile("published"));
-            const auto paths = halionbridge::detail::makeMacroPageInjectionWorkPaths(output);
+            const auto tempRoot = halionbridge::detail::toStdPath(root.getChildFile("temp"));
+            const auto tempPaths = halionbridge::detail::makeMacroPageInjectionTempPaths(tempRoot);
             const auto relative = std::filesystem::path("nested/voice.vstpreset");
-            const auto preset = paths.presets / relative;
+            const auto preset = tempPaths.presets / relative;
             const auto sidecar = halionbridge::detail::makeVstPresetInfoReplacementTemporaryPath(preset);
             expect(juce::File(halionbridge::detail::toJuceString(preset)).getParentDirectory().createDirectory());
             expect(juce::File(halionbridge::detail::toJuceString(preset)).replaceWithText("partial preset"));
             expect(juce::File(halionbridge::detail::toJuceString(sidecar)).replaceWithText("partial metadata"));
             auto error = std::string{};
-            expect(halionbridge::detail::removeMacroPageInjectionStagedPreset(paths, relative, error), error);
+            expect(halionbridge::detail::removeMacroPageInjectionStagedPreset(tempPaths.presets, relative, error), error);
             expect(!juce::File(halionbridge::detail::toJuceString(preset)).exists());
             expect(!juce::File(halionbridge::detail::toJuceString(sidecar)).exists());
             root.deleteRecursively();

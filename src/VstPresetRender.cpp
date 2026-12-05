@@ -508,6 +508,7 @@ VstPresetRenderSourceCollection collectVstPresetRenderSources(const std::filesys
         return result;
     }
 
+    const auto normalizedRelativeRoot = normalizeLexicalRoot(relativeRoot);
     for (const auto& file : files)
     {
         auto error = std::string{};
@@ -517,14 +518,13 @@ VstPresetRenderSourceCollection collectVstPresetRenderSources(const std::filesys
             result.errors.push_back(error);
             continue;
         }
-        auto relative = std::filesystem::relative(file, relativeRoot, filesystemError);
-        if (filesystemError || relative.empty() || relative.is_absolute())
+        auto relative = file.lexically_normal().lexically_relative(normalizedRelativeRoot).lexically_normal();
+        if (relative.empty() || relative.is_absolute())
         {
             result.errors.push_back("Could not determine a safe relative VSTPreset path for " + file.string());
-            filesystemError.clear();
             continue;
         }
-        result.files.push_back({file, relative.lexically_normal(), *hash});
+        result.files.push_back({file, std::move(relative), *hash});
     }
 
     if (result.files.empty() && result.errors.empty())

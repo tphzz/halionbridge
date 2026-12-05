@@ -124,9 +124,18 @@ class VstPresetInspectionTests final : public juce::UnitTest
             const auto text = halionbridge::detail::createVstPresetInspectionRuntimeModuleText(config);
             expect(text.find("HALIONBRIDGE_PRESET_INSPECTION_ROOT") != std::string::npos);
             expect(text.find("HALIONBRIDGE_PRESET_INSPECTION_REPORT") != std::string::npos);
+            expect(text.find("HALIONBRIDGE_PROGRESS_LOG = nil") != std::string::npos);
             expect(text.find("C:/Presets/One.vstpreset") != std::string::npos);
             expect(text.find("Nested/Two.vstpreset") != std::string::npos);
             expect(text.find("halionbridge_preset_inspect") != std::string::npos);
+
+            auto configWithLog = config;
+            configWithLog.progressLogPath =
+                std::filesystem::path("C:/Users/Test/Documents/Steinberg/HALion/Library/scripts/halionbridge_progress_inspect.log");
+            const auto textWithLog = halionbridge::detail::createVstPresetInspectionRuntimeModuleText(configWithLog);
+            expect(textWithLog.find("HALIONBRIDGE_PROGRESS_LOG = "
+                                    "\"C:/Users/Test/Documents/Steinberg/HALion/Library/scripts/halionbridge_progress_inspect.log\"") !=
+                   std::string::npos);
         }
 
         beginTest("Inspection report validation enforces its versioned contract");

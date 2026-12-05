@@ -322,12 +322,13 @@ void writeInjectMacroPageHelp(std::ostream& output, const bool includeHeader = t
            << "\n"
            << "Required options:\n"
            << "  --input-directory <dir>  Directory containing source Program .vstpreset files.\n"
-           << "  --output-directory <dir> New destination directory. It must not already exist.\n"
-           << "  --donor-preset <file>    Program .vstpreset carrying the target macro page.\n"
+           << "  --output-directory <dir> Destination directory. Created if missing; colliding presets require --overwrite or --resume.\n"
+           << "  --donor-preset <file>    Program .vstpreset (not a Layer preset) carrying the target macro page on its Program root.\n"
            << "\n"
            << "Injection options:\n"
            << "  --recursive              Include subdirectories and preserve their relative paths.\n"
            << "  --resume                 Resume a matching interrupted run after hash verification.\n"
+           << "  --overwrite              Atomically replace colliding .vstpreset files in the output directory.\n"
            << "  --chunk-size <n>         Presets per isolated HALion invocation. Defaults to 1000.\n"
            << "  --fail-fast              Stop after the first incomplete or failed chunk.\n"
            << "\n"
@@ -833,19 +834,28 @@ int main(int argc, char* argv[])
             return 1;
         }
 
-        const auto runResult = halionbridge::detail::runVstPresetMetadataCommand(*parseResult.options);
-        if (runResult.exitCode != 0)
-        {
-            writeVersionHeader(std::cerr);
-            std::cerr << "\n";
-            writeCliDiagnostics(std::cerr, runResult.diagnostics);
-            return runResult.exitCode;
-        }
-
         writeVersionHeader(std::cout);
         std::cout << "\n";
-        writeCliDiagnostics(std::cout, runResult.diagnostics);
-        return 0;
+        halionbridge::log::configureFromEnvironment();
+
+        const auto runResult = halionbridge::detail::runVstPresetMetadataCommand(*parseResult.options);
+        for (const auto& diagnostic : runResult.diagnostics)
+        {
+            switch (diagnostic.level)
+            {
+            case halionbridge::detail::CliDiagnosticLevel::info:
+                halionbridge::log::info("{}", diagnostic.message);
+                break;
+            case halionbridge::detail::CliDiagnosticLevel::warning:
+                halionbridge::log::warn("{}", diagnostic.message);
+                break;
+            case halionbridge::detail::CliDiagnosticLevel::error:
+                halionbridge::log::error("{}", diagnostic.message);
+                break;
+            }
+        }
+        halionbridge::log::flush();
+        return runResult.exitCode;
     }
 
 #if HALIONBRIDGE_ENABLE_CONVERTERS

@@ -1,4 +1,5 @@
 #include "MacroPageInjection.h"
+#include "halionbridge/Bridge.h"
 #include "VstPresetMetadata.h"
 
 #include "PathUtils.h"
@@ -8,7 +9,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cctype>
+#include <cstddef>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -240,21 +243,22 @@ bool readStringProperty(const juce::DynamicObject& object, const char* name, std
     return true;
 }
 
-bool pathStatusIsDirectoryNoFollow(const std::filesystem::path& path, std::string& error)
+bool pathsEqualForGuard(const std::filesystem::path& left, const std::filesystem::path& right)
 {
-    auto filesystemError = std::error_code{};
-    const auto status = std::filesystem::symlink_status(path, filesystemError);
-    if (filesystemError || std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status))
-    {
-        error = "Macro-page staging path is not a non-symlink directory: " + path.string();
-        return false;
-    }
-    return true;
+    auto leftText = genericPathString(left.lexically_normal());
+    auto rightText = genericPathString(right.lexically_normal());
+#if JUCE_WINDOWS
+    leftText = toLowerAscii(std::move(leftText));
+    rightText = toLowerAscii(std::move(rightText));
+#endif
+    return leftText == rightText;
 }
 
 } // namespace
 
-MacroPageInjectionCollectionResult collectMacroPageInjectionFiles(const std::filesystem::path& inputDirectory, const bool recursive)
+MacroPageInjectionCollectionResult collectMacroPageInjectionFiles(const std::filesystem::path& inputDirectory, const bool recursive,
+                                                                  const MacroPageScanProgressCallback& onProgress,
+                                                                  const MacroPageStopPredicate& shouldStop)
 {
     auto result = MacroPageInjectionCollectionResult{};
     auto error = std::error_code{};
@@ -265,22 +269,17 @@ MacroPageInjectionCollectionResult collectMacroPageInjectionFiles(const std::fil
         return result;
     }
 
+    const auto normalizedRoot = normalizeLexicalRoot(inputDirectory);
+    constexpr auto kProgressInterval = std::chrono::seconds{2};
+    auto nextProgress = std::chrono::steady_clock::now() + kProgressInterval;
     auto seen = std::set<std::string>{};
-    const auto addEntry = [&](const std::filesystem::directory_entry& entry)
+    const auto addEntry = [&](const std::filesystem::directory_entry& entry, const std::filesystem::file_status status)
     {
-        auto statusError = std::error_code{};
-        const auto status = entry.symlink_status(statusError);
-        if (statusError)
-        {
-            result.errors.push_back("Could not inspect input entry " + entry.path().string() + ": " + statusError.message());
-            return;
-        }
         if (std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status) || !hasVstPresetExtension(entry.path()))
             return;
 
-        auto relativeError = std::error_code{};
-        auto relativePath = std::filesystem::relative(entry.path(), inputDirectory, relativeError);
-        if (relativeError || !isSafeRelativePath(relativePath))
+        auto relativePath = entry.path().lexically_relative(normalizedRoot).lexically_normal();
+        if (!isSafeRelativePath(relativePath))
         {
             result.errors.push_back("Could not derive a safe relative path for " + entry.path().string());
             return;
@@ -293,25 +292,63 @@ MacroPageInjectionCollectionResult collectMacroPageInjectionFiles(const std::fil
             return;
         }
         result.files.push_back({entry.path(), std::move(relativePath)});
+        if (onProgress)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= nextProgress)
+            {
+                onProgress(result.files.size());
+                nextProgress = now + kProgressInterval;
+            }
+        }
     };
 
     if (recursive)
     {
-        for (auto iterator = std::filesystem::recursive_directory_iterator(inputDirectory, std::filesystem::directory_options::none, error);
+        for (auto iterator = std::filesystem::recursive_directory_iterator(normalizedRoot, std::filesystem::directory_options::none, error);
              !error && iterator != std::filesystem::recursive_directory_iterator(); iterator.increment(error))
         {
+            if (shouldStop && shouldStop())
+            {
+                result.stopped = true;
+                return result;
+            }
             auto statusError = std::error_code{};
             const auto status = iterator->symlink_status(statusError);
-            if (!statusError && std::filesystem::is_symlink(status) && iterator->is_directory(statusError))
-                iterator.disable_recursion_pending();
-            addEntry(*iterator);
+            if (statusError)
+            {
+                result.errors.push_back("Could not inspect input entry " + iterator->path().string() + ": " + statusError.message());
+                continue;
+            }
+            if (std::filesystem::is_symlink(status))
+            {
+                auto targetError = std::error_code{};
+                if (iterator->is_directory(targetError))
+                    iterator.disable_recursion_pending();
+                continue;
+            }
+            addEntry(*iterator, status);
         }
     }
     else
     {
-        for (auto iterator = std::filesystem::directory_iterator(inputDirectory, std::filesystem::directory_options::none, error);
+        for (auto iterator = std::filesystem::directory_iterator(normalizedRoot, std::filesystem::directory_options::none, error);
              !error && iterator != std::filesystem::directory_iterator(); iterator.increment(error))
-            addEntry(*iterator);
+        {
+            if (shouldStop && shouldStop())
+            {
+                result.stopped = true;
+                return result;
+            }
+            auto statusError = std::error_code{};
+            const auto status = iterator->symlink_status(statusError);
+            if (statusError)
+            {
+                result.errors.push_back("Could not inspect input entry " + iterator->path().string() + ": " + statusError.message());
+                continue;
+            }
+            addEntry(*iterator, status);
+        }
     }
 
     if (error)
@@ -420,11 +457,45 @@ MacroPageInjectionReceiptResult parseMacroPageInjectionReceipt(const std::string
     return result;
 }
 
-MacroPageInjectionWorkPaths makeMacroPageInjectionWorkPaths(const std::filesystem::path& outputDirectory)
+std::filesystem::path getDefaultMacroPageResumeStateRoot()
 {
-    auto root = outputDirectory;
+#if JUCE_WINDOWS
+    const auto localAppData = juce::SystemStats::getEnvironmentVariable("LOCALAPPDATA", {});
+    const auto base = localAppData.isNotEmpty() ? toStdPath(juce::File(localAppData))
+                                                : toStdPath(juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory));
+    return base / "halionbridge" / "macro-page-resume";
+#else
+    return toStdPath(juce::File::getSpecialLocation(juce::File::userHomeDirectory)) / "Library" / "Caches" / "halionbridge" /
+           "macro-page-resume";
+#endif
+}
+
+MacroPageInjectionTempPaths makeMacroPageInjectionTempPaths(const std::optional<std::filesystem::path>& tempRootOverride)
+{
+    const auto base = tempRootOverride ? *tempRootOverride : toStdPath(juce::File::getSpecialLocation(juce::File::tempDirectory));
+    const auto token = juce::Uuid().toString().substring(0, 12).toStdString();
+    const auto root = (base / ("hb-mp-" + token)).lexically_normal();
+    return {root, root / "rt", root / "presets"};
+}
+
+MacroPageInjectionResumePaths makeMacroPageInjectionResumePaths(const std::filesystem::path& canonicalOutputDirectory,
+                                                                const std::optional<std::filesystem::path>& stateRootOverride)
+{
+    const auto stateRoot = (stateRootOverride ? *stateRootOverride : getDefaultMacroPageResumeStateRoot()).lexically_normal();
+    auto keyText = genericPathString(canonicalOutputDirectory.lexically_normal());
+#if JUCE_WINDOWS
+    keyText = toLowerAscii(std::move(keyText));
+#endif
+    const auto sessionKey = juce::SHA256(keyText.data(), keyText.size()).toHexString().toStdString();
+    const auto root = (stateRoot / sessionKey).lexically_normal();
+    return {stateRoot, root, root / "manifest.json", root / "completed.log"};
+}
+
+std::filesystem::path makeLegacyMacroPageWorkDirectoryPath(const std::filesystem::path& canonicalOutputDirectory)
+{
+    auto root = canonicalOutputDirectory;
     root += ".halionbridge-macro-page-work";
-    return {root, root / "manifest.json", root / "completed.log", root / "runtime", root / "presets"};
+    return root;
 }
 
 bool writeMacroPageInjectionManifest(const std::filesystem::path& path, const MacroPageInjectionManifest& manifest, std::string& error)
@@ -527,6 +598,36 @@ bool readMacroPageInjectionManifest(const std::filesystem::path& path, MacroPage
     {
         error = "Macro-page manifest contains no preset files.";
         return false;
+    }
+    return true;
+}
+
+bool macroPageInjectionManifestHeaderMatches(const MacroPageInjectionManifest& actual, const std::filesystem::path& inputDirectory,
+                                             const std::filesystem::path& outputDirectory, const std::filesystem::path& donorPreset,
+                                             const std::string_view donorSha256, const bool recursive, std::string& error)
+{
+    if (actual.inputDirectory == inputDirectory && actual.outputDirectory == outputDirectory && actual.donorPreset == donorPreset &&
+        actual.donorSha256 == donorSha256 && actual.recursive == recursive)
+        return true;
+    error = "The interrupted macro-page run does not match the current input, donor, output, or recursion settings.";
+    return false;
+}
+
+bool macroPageInjectionManifestFileListMatches(const MacroPageInjectionManifest& actual,
+                                               const std::span<const MacroPageInjectionFile> files, std::string& error)
+{
+    if (actual.files.size() != files.size())
+    {
+        error = "The interrupted macro-page run does not match the current source preset list.";
+        return false;
+    }
+    for (std::size_t index = 0; index < files.size(); ++index)
+    {
+        if (actual.files[index].relativePath != files[index].relativePath)
+        {
+            error = "The interrupted macro-page run does not match the current source preset list.";
+            return false;
+        }
     }
     return true;
 }
@@ -637,33 +738,6 @@ MacroPageInjectionCompletionReadResult readMacroPageInjectionCompletions(const s
     return result;
 }
 
-bool publishMacroPageInjectionPresets(const MacroPageInjectionWorkPaths& paths, const std::filesystem::path& outputDirectory,
-                                      std::string& error)
-{
-    if (makeMacroPageInjectionWorkPaths(outputDirectory).root.lexically_normal() != paths.root.lexically_normal())
-    {
-        error = "Refusing to publish from an unexpected macro-page work directory.";
-        return false;
-    }
-    auto filesystemError = std::error_code{};
-    const auto outputStatus = std::filesystem::symlink_status(outputDirectory, filesystemError);
-    if (outputStatus.type() != std::filesystem::file_type::not_found)
-    {
-        error = "Macro-page output directory already exists: " + outputDirectory.string();
-        return false;
-    }
-    filesystemError.clear();
-    if (!pathStatusIsDirectoryNoFollow(paths.presets, error))
-        return false;
-    std::filesystem::rename(paths.presets, outputDirectory, filesystemError);
-    if (filesystemError)
-    {
-        error = "Could not publish macro-page preset tree at " + outputDirectory.string() + ": " + filesystemError.message();
-        return false;
-    }
-    return true;
-}
-
 std::optional<std::string> sha256MacroPageInjectionFile(const std::filesystem::path& path, std::string& error)
 {
     error.clear();
@@ -683,6 +757,53 @@ std::optional<std::string> sha256MacroPageInjectionFile(const std::filesystem::p
         return std::nullopt;
     }
     return juce::SHA256(*stream).toHexString().toStdString();
+}
+
+std::optional<std::string> validateAndHashMacroPagePresetFile(const std::filesystem::path& path, std::string& error)
+{
+    error.clear();
+    auto filesystemError = std::error_code{};
+    const auto filesystemPath = toFilesystemAccessPath(path);
+    const auto status = std::filesystem::symlink_status(filesystemPath, filesystemError);
+    if (filesystemError || std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status))
+    {
+        error = "VSTPreset file is missing, non-regular, or symlinked: " + path.string();
+        return std::nullopt;
+    }
+
+    auto stream = std::ifstream(filesystemPath, std::ios::binary | std::ios::ate);
+    if (!stream)
+    {
+        error = "Could not read VSTPreset file: " + path.string();
+        return std::nullopt;
+    }
+    const auto size = stream.tellg();
+    constexpr auto maximumBytes = std::streamoff{256 * 1024 * 1024};
+    if (size < 0 || size > maximumBytes)
+    {
+        error = "VSTPreset file has an invalid or excessive size: " + path.string();
+        return std::nullopt;
+    }
+
+    auto bytes = std::vector<std::byte>(static_cast<std::size_t>(size));
+    stream.seekg(0, std::ios::beg);
+    if (!bytes.empty())
+        stream.read(reinterpret_cast<char*>(bytes.data()), size);
+    if (!stream)
+    {
+        error = "Could not read VSTPreset file: " + path.string();
+        return std::nullopt;
+    }
+
+    if (!validateVstPresetContainerBytes(bytes, path, error))
+        return std::nullopt;
+    if (!Bridge::inspectVstPresetContainer(bytes))
+    {
+        error = "File is not a valid VST3 preset container: " + path.string();
+        return std::nullopt;
+    }
+
+    return juce::SHA256(bytes.data(), bytes.size()).toHexString().toStdString();
 }
 
 bool writeMacroPageInjectionRuntimeFile(const std::filesystem::path& path, const std::string_view text, std::string& error)
@@ -710,7 +831,7 @@ bool readMacroPageInjectionReceiptFile(const std::filesystem::path& path, std::s
     return readTextFile(path, text, error);
 }
 
-bool removeMacroPageInjectionStagedPreset(const MacroPageInjectionWorkPaths& paths, const std::filesystem::path& relativePath,
+bool removeMacroPageInjectionStagedPreset(const std::filesystem::path& presetsRoot, const std::filesystem::path& relativePath,
                                           std::string& error)
 {
     error.clear();
@@ -719,8 +840,8 @@ bool removeMacroPageInjectionStagedPreset(const MacroPageInjectionWorkPaths& pat
         error = "Refusing to remove an unsafe macro-page staging path: " + relativePath.string();
         return false;
     }
-    const auto target = (paths.presets / relativePath).lexically_normal();
-    if (target.parent_path().empty() || target == paths.presets.lexically_normal())
+    const auto target = (presetsRoot / relativePath).lexically_normal();
+    if (target.parent_path().empty() || target == presetsRoot.lexically_normal())
     {
         error = "Refusing to remove an invalid macro-page staging path: " + target.string();
         return false;
@@ -730,7 +851,9 @@ bool removeMacroPageInjectionStagedPreset(const MacroPageInjectionWorkPaths& pat
     const auto metadataTemporary = makeVstPresetInfoReplacementTemporaryPath(target);
     const auto filesystemMetadataTemporary = toFilesystemAccessPath(metadataTemporary);
     const auto temporaryStatus = std::filesystem::symlink_status(filesystemMetadataTemporary, filesystemError);
-    if (temporaryStatus.type() != std::filesystem::file_type::not_found)
+    const auto temporaryMissing = temporaryStatus.type() == std::filesystem::file_type::not_found ||
+                                  filesystemError == std::make_error_code(std::errc::no_such_file_or_directory);
+    if (!temporaryMissing)
     {
         if (filesystemError || std::filesystem::is_symlink(temporaryStatus) || !std::filesystem::is_regular_file(temporaryStatus) ||
             !std::filesystem::remove(filesystemMetadataTemporary, filesystemError) || filesystemError)
@@ -759,30 +882,31 @@ bool removeMacroPageInjectionStagedPreset(const MacroPageInjectionWorkPaths& pat
     return true;
 }
 
-bool cleanupMacroPageInjectionWorkDirectory(const MacroPageInjectionWorkPaths& paths, const std::filesystem::path& outputDirectory,
-                                            std::string& error)
+bool cleanupMacroPageDirectory(const std::filesystem::path& directory, const std::filesystem::path& expectedParent, std::string& error)
 {
     error.clear();
-    if (makeMacroPageInjectionWorkPaths(outputDirectory).root.lexically_normal() != paths.root.lexically_normal())
+    const auto normalized = directory.lexically_normal();
+    if (normalized.empty() || !pathsEqualForGuard(normalized.parent_path(), expectedParent))
     {
-        error = "Refusing to clean an unexpected macro-page work directory.";
+        error = "Refusing to clean a directory outside its expected parent: " + directory.string();
         return false;
     }
 
     auto filesystemError = std::error_code{};
-    const auto status = std::filesystem::symlink_status(paths.root, filesystemError);
+    const auto filesystemDirectory = toFilesystemAccessPath(normalized);
+    const auto status = std::filesystem::symlink_status(filesystemDirectory, filesystemError);
     if (status.type() == std::filesystem::file_type::not_found ||
         filesystemError == std::make_error_code(std::errc::no_such_file_or_directory))
         return true;
     if (filesystemError || std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status))
     {
-        error = "Refusing to clean a non-directory or symlinked macro-page work path: " + paths.root.string();
+        error = "Refusing to clean a non-directory or symlinked macro-page path: " + directory.string();
         return false;
     }
-    std::filesystem::remove_all(paths.root, filesystemError);
+    std::filesystem::remove_all(filesystemDirectory, filesystemError);
     if (filesystemError)
     {
-        error = "Could not clean macro-page work directory " + paths.root.string() + ": " + filesystemError.message();
+        error = "Could not clean macro-page directory " + directory.string() + ": " + filesystemError.message();
         return false;
     }
     return true;

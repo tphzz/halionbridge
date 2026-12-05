@@ -9,12 +9,16 @@
 
 local RUNTIME_ROOT = tostring(HALIONBRIDGE_PRESET_INSPECTION_ROOT or ""):gsub("\\", "/")
 local REPORT_PATH = tostring(HALIONBRIDGE_PRESET_INSPECTION_REPORT or ""):gsub("\\", "/")
+local PROGRESS_LOG_PATH = tostring(HALIONBRIDGE_PROGRESS_LOG or ""):gsub("\\", "/")
 local PRESETS = HALIONBRIDGE_PRESET_INSPECTION_PRESETS or {}
 
 if RUNTIME_ROOT ~= "" and RUNTIME_ROOT:sub(-1) ~= "/" then RUNTIME_ROOT = RUNTIME_ROOT .. "/" end
 
 local STATUS_OK_PATH = RUNTIME_ROOT .. "halionbridge_status_ok.vstpreset"
 local STATUS_FAILED_PATH = RUNTIME_ROOT .. "halionbridge_status_failed.vstpreset"
+local PROGRESS_LOG_FILE = nil
+local PROGRESS_LOG_DISABLED = (PROGRESS_LOG_PATH == "")
+local PROGRESS_SEQUENCE = 0
 local SCRIPT_TIMEOUT_MS = 600000
 local MAX_VALUE_DEPTH = 12
 local MAX_VALUE_ENTRIES = 10000
@@ -306,8 +310,74 @@ local function inspectElement(element, ancestors, depth)
     return record
 end
 
-local function writeProgress(message)
-    pcall(print, tostring(message or ""))
+local function progressLevel(value)
+    value = tostring(value or ""):lower():gsub("[^%w]+", "_"):gsub("_+", "_"):gsub("^_+", ""):gsub("_+$", "")
+    if value == "warning" or value == "warn" then return "w" end
+    if value == "error" or value == "failed" or value == "failure" then return "e" end
+    return "i"
+end
+
+local function escapeProgressLogMessage(message)
+    message = tostring(message or "")
+    return (message:gsub("[\\\r\n\t%z]", {
+        ["\\"] = "\\\\",
+        ["\r"] = "\\r",
+        ["\n"] = "\\n",
+        ["\t"] = "\\t",
+        ["\0"] = "\\0",
+    }))
+end
+
+local function closeProgressLog()
+    if PROGRESS_LOG_FILE ~= nil then
+        pcall(PROGRESS_LOG_FILE.flush, PROGRESS_LOG_FILE)
+        pcall(PROGRESS_LOG_FILE.close, PROGRESS_LOG_FILE)
+        PROGRESS_LOG_FILE = nil
+    end
+end
+
+local function writeProgressLogLine(sequence, level, message)
+    if PROGRESS_LOG_DISABLED then return false end
+
+    if PROGRESS_LOG_FILE == nil then
+        local okOpen, handle = pcall(function()
+            return io.open(PROGRESS_LOG_PATH, "wb")
+        end)
+        if not okOpen or not handle then
+            PROGRESS_LOG_DISABLED = true
+            return false
+        end
+        PROGRESS_LOG_FILE = handle
+    end
+
+    local line = string.format("%d\t%s\t%s\n", sequence, level, escapeProgressLogMessage(message))
+    local okWrite, writeResult = pcall(PROGRESS_LOG_FILE.write, PROGRESS_LOG_FILE, line)
+    if not okWrite or not writeResult then
+        closeProgressLog()
+        PROGRESS_LOG_DISABLED = true
+        return false
+    end
+
+    local okFlush = pcall(PROGRESS_LOG_FILE.flush, PROGRESS_LOG_FILE)
+    if not okFlush then
+        closeProgressLog()
+        PROGRESS_LOG_DISABLED = true
+        return false
+    end
+
+    return true
+end
+
+local function writeProgress(kind, message)
+    if message == nil then
+        message = kind
+        kind = "info"
+    end
+
+    message = tostring(message or "")
+    pcall(print, message)
+    PROGRESS_SEQUENCE = PROGRESS_SEQUENCE + 1
+    writeProgressLogLine(PROGRESS_SEQUENCE, progressLevel(kind), message)
 end
 
 local function extendScriptExecutionTimeout()
@@ -381,17 +451,17 @@ local function runInspection()
         return report, false, "Preset-inspection runtime configuration is incomplete."
     end
 
-    writeProgress("Starting HALion VSTPreset inspection...")
+    writeProgress("info", "Starting HALion VSTPreset inspection...")
     for index, specification in ipairs(PRESETS) do
         local relativePath = tostring(specification.relative or "")
-        writeProgress(string.format("Inspecting %d/%d: %s", index, #PRESETS, relativePath))
+        writeProgress("info", string.format("Inspecting %d/%d: %s", index, #PRESETS, relativePath))
         local record = inspectPreset(specification)
         report.presets[#report.presets + 1] = record
         if record.ok then
             report.summary.inspected = report.summary.inspected + 1
         else
             report.summary.failed = report.summary.failed + 1
-            writeProgress("Error: " .. tostring(record.errors[1] or relativePath))
+            writeProgress("error", "Error: " .. tostring(record.errors[1] or relativePath))
         end
     end
 
@@ -414,15 +484,16 @@ end
 
 local reportWritten, reportError = writeReport(report)
 if not reportWritten then
-    writeProgress("Error: " .. tostring(reportError))
+    writeProgress("error", "Error: " .. tostring(reportError))
     inspectionOk = false
 end
-if fatalError then writeProgress("Error: " .. tostring(fatalError)) end
+if fatalError then writeProgress("error", "Error: " .. tostring(fatalError)) end
 
 local okStatus, statusWritten = pcall(writeStatus, inspectionOk == true and reportWritten == true)
 restoreScriptExecutionTimeout(previousTimeout)
 if not okStatus or not statusWritten then
-    writeProgress("Error: Could not write preset-inspection status marker.")
+    writeProgress("error", "Error: Could not write preset-inspection status marker.")
 end
 
+closeProgressLog()
 return report

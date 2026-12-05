@@ -25,6 +25,7 @@ struct VstPresetInspectionRuntimeConfig
     std::filesystem::path runtimeRoot;
     std::filesystem::path reportPath;
     std::vector<VstPresetInspectionFile> files;
+    std::filesystem::path progressLogPath;
 };
 
 struct VstPresetInspectionReportSummary

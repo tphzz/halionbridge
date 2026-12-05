@@ -8,6 +8,7 @@
 -- used by the generic build runner.
 
 local RUNTIME_ROOT = tostring(HALIONBRIDGE_PRESET_REMAP_ROOT or ""):gsub("\\", "/")
+local PROGRESS_LOG_PATH = tostring(HALIONBRIDGE_PROGRESS_LOG or ""):gsub("\\", "/")
 local PRESET_PATHS = HALIONBRIDGE_PRESET_REMAP_PRESETS or {}
 local OLD_ROOT = tostring(HALIONBRIDGE_PRESET_REMAP_OLD_ROOT or ""):gsub("\\", "/")
 local NEW_ROOT = tostring(HALIONBRIDGE_PRESET_REMAP_NEW_ROOT or ""):gsub("\\", "/")
@@ -19,6 +20,8 @@ if NEW_ROOT ~= "" and NEW_ROOT:sub(-1) ~= "/" then NEW_ROOT = NEW_ROOT .. "/" en
 
 local STATUS_OK_PATH = RUNTIME_ROOT .. "halionbridge_status_ok.vstpreset"
 local STATUS_FAILED_PATH = RUNTIME_ROOT .. "halionbridge_status_failed.vstpreset"
+local PROGRESS_LOG_FILE = nil
+local PROGRESS_LOG_DISABLED = (PROGRESS_LOG_PATH == "")
 local PROGRESS_SEQUENCE = 0
 local PROGRESS_WRITE_FAILURES = 0
 local MAX_PROGRESS_MESSAGE_BYTES = 88
@@ -79,13 +82,69 @@ local function encodeProgressMessage(message, byteBudget)
     end))
 end
 
+local function escapeProgressLogMessage(message)
+    message = tostring(message or "")
+    return (message:gsub("[\\\r\n\t%z]", {
+        ["\\"] = "\\\\",
+        ["\r"] = "\\r",
+        ["\n"] = "\\n",
+        ["\t"] = "\\t",
+        ["\0"] = "\\0",
+    }))
+end
+
+local function closeProgressLog()
+    if PROGRESS_LOG_FILE ~= nil then
+        pcall(PROGRESS_LOG_FILE.flush, PROGRESS_LOG_FILE)
+        pcall(PROGRESS_LOG_FILE.close, PROGRESS_LOG_FILE)
+        PROGRESS_LOG_FILE = nil
+    end
+end
+
+local function writeProgressLogLine(sequence, level, message)
+    if PROGRESS_LOG_DISABLED then return false end
+
+    if PROGRESS_LOG_FILE == nil then
+        local okOpen, handle = pcall(function()
+            return io.open(PROGRESS_LOG_PATH, "wb")
+        end)
+        if not okOpen or not handle then
+            PROGRESS_LOG_DISABLED = true
+            return false
+        end
+        PROGRESS_LOG_FILE = handle
+    end
+
+    local line = string.format("%d\t%s\t%s\n", sequence, level, escapeProgressLogMessage(message))
+    local okWrite, writeResult = pcall(PROGRESS_LOG_FILE.write, PROGRESS_LOG_FILE, line)
+    if not okWrite or not writeResult then
+        closeProgressLog()
+        PROGRESS_LOG_DISABLED = true
+        return false
+    end
+
+    local okFlush = pcall(PROGRESS_LOG_FILE.flush, PROGRESS_LOG_FILE)
+    if not okFlush then
+        closeProgressLog()
+        PROGRESS_LOG_DISABLED = true
+        return false
+    end
+
+    return true
+end
+
 local function writeProgress(kind, message)
+    PROGRESS_SEQUENCE = PROGRESS_SEQUENCE + 1
+    local markerLevel = progressLevel(kind)
+
+    if writeProgressLogLine(PROGRESS_SEQUENCE, markerLevel, message) then
+        PROGRESS_WRITE_FAILURES = 0
+        return true
+    end
+
     if RUNTIME_ROOT == "" then return false end
 
-    PROGRESS_SEQUENCE = PROGRESS_SEQUENCE + 1
-
     local markerLayer = Layer()
-    local markerLevel = progressLevel(kind)
     local markerMessage = encodeProgressMessage(message, progressMessageByteBudget())
     local markerName = string.format("hbp_%06d_%s_%s", PROGRESS_SEQUENCE, markerLevel, markerMessage)
     local markerPath = RUNTIME_ROOT .. markerName .. ".vstpreset"
@@ -289,3 +348,5 @@ restoreScriptExecutionTimeout(previousScriptTimeout)
 if not statusWritten then
     emitSafely("error", "Error: " .. tostring(statusError))
 end
+
+closeProgressLog()

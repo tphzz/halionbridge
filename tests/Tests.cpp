@@ -8,6 +8,7 @@
 #include "PathUtils.h"
 #include "PluginScan.h"
 #include "PresetRemap.h"
+#include "ProgressLog.h"
 #include "ProgressMarkers.h"
 #include "VstPresetMetadata.h"
 #if HALIONBRIDGE_ENABLE_CONVERTERS
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <span>
@@ -610,6 +612,7 @@ class BridgeTests : public juce::UnitTest
             const auto runtimeText = halionbridge::detail::createPresetRemapRuntimeModuleText(
                 {halionbridge::detail::toStdPath(stageDir), relativePresetPaths, "C:\\old\\Samples", "D:\\new\\Samples", "HS"});
             expect(runtimeText.find("HALIONBRIDGE_PRESET_REMAP_ROOT") != std::string::npos);
+            expect(runtimeText.find("HALIONBRIDGE_PROGRESS_LOG = nil") != std::string::npos);
             expect(runtimeText.find("HALIONBRIDGE_PRESET_REMAP_PRESETS") != std::string::npos);
             expect(runtimeText.find("\"alpha.vstpreset\"") != std::string::npos);
             expect(runtimeText.find("\"nested/beta.VSTPRESET\"") != std::string::npos);
@@ -617,6 +620,15 @@ class BridgeTests : public juce::UnitTest
             expect(runtimeText.find("C:/old/Samples/") != std::string::npos);
             expect(runtimeText.find("D:/new/Samples/") != std::string::npos);
             expect(runtimeText.find("halionbridge_preset_remap") != std::string::npos);
+
+            const auto runtimeTextWithLog = halionbridge::detail::createPresetRemapRuntimeModuleText(
+                {halionbridge::detail::toStdPath(stageDir), relativePresetPaths, "C:\\old\\Samples", "D:\\new\\Samples", "HS",
+                 std::filesystem::path(
+                     "C:\\Users\\Test\\Documents\\Steinberg\\HALion\\Library\\scripts\\halionbridge_progress_remap.log")});
+            expect(
+                runtimeTextWithLog.find("HALIONBRIDGE_PROGRESS_LOG = "
+                                        "\"C:/Users/Test/Documents/Steinberg/HALion/Library/scripts/halionbridge_progress_remap.log\"") !=
+                std::string::npos);
 
             std::vector<std::string> copyErrors;
             expect(
@@ -2968,6 +2980,153 @@ class BridgeTests : public juce::UnitTest
             tempDir.deleteRecursively();
         }
 
+        beginTest("Progress Log - UTF-8 escaping, long messages, levels, and malformed fallback");
+        {
+            const std::string longPath(260, 'a');
+            const std::string utf8Message = "Validating macro page 760/1000: Aminet/Collection/\xC3\x9C"
+                                            "ber/\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E/" +
+                                            longPath + "\\patch.vstpreset\nsecond\tline\rwith\\slash";
+            const auto escaped = halionbridge::detail::escapeProgressLogMessage(utf8Message);
+            expect(escaped.find('\n') == std::string::npos);
+            expect(escaped.find('\r') == std::string::npos);
+            expect(escaped.find('\t') == std::string::npos);
+            expectEquals(halionbridge::detail::unescapeProgressLogMessage(escaped), utf8Message);
+
+            const auto parsedInfo = halionbridge::detail::parseProgressLogLine("42\ti\t" + escaped + "\r");
+            expect(parsedInfo.has_value());
+            if (parsedInfo)
+            {
+                expectEquals(static_cast<int>(parsedInfo->sequence), 42);
+                expect(parsedInfo->level == halionbridge::log::Level::info);
+                expectEquals(parsedInfo->message, utf8Message);
+            }
+
+            const auto parsedWarn = halionbridge::detail::parseProgressLogLine("43\tw\tHeads up");
+            expect(parsedWarn.has_value());
+            if (parsedWarn)
+                expect(parsedWarn->level == halionbridge::log::Level::warn);
+
+            const auto parsedError = halionbridge::detail::parseProgressLogLine("44\te\tLine 1\\nLine 2");
+            expect(parsedError.has_value());
+            if (parsedError)
+            {
+                expect(parsedError->level == halionbridge::log::Level::error);
+                expectEquals(parsedError->message, std::string("Line 1\nLine 2"));
+            }
+
+            const auto parsedMalformed = halionbridge::detail::parseProgressLogLine("unstructured fallback line");
+            expect(parsedMalformed.has_value());
+            if (parsedMalformed)
+            {
+                expectEquals(static_cast<int>(parsedMalformed->sequence), 0);
+                expect(parsedMalformed->level == halionbridge::log::Level::info);
+                expectEquals(parsedMalformed->message, std::string("unstructured fallback line"));
+            }
+
+            expect(!halionbridge::detail::parseProgressLogLine("").has_value());
+        }
+
+        beginTest("Progress Log - incremental tailing while writer holds open file handle");
+        {
+            auto tempDir = cleanTempDirectory("halionbridge_progress_log_reader");
+            expect(tempDir.createDirectory());
+
+            const auto logFile = tempDir.getChildFile("halionbridge_progress_live.log");
+            halionbridge::detail::ProgressLogReader reader(logFile);
+
+            expect(reader.pollRecords(false).empty());
+
+            {
+                std::ofstream writer(halionbridge::detail::toStdPath(logFile), std::ios::binary | std::ios::app);
+                expect(writer.is_open());
+
+                // Write first complete line and a partial split UTF-8 line without closing writer.
+                writer << "1\ti\tFirst message with 100% intact path\n";
+                writer << "2\tw\tSplit UTF-8: ";
+                writer.put(static_cast<char>(0xC3));
+                writer.flush();
+
+                const auto firstBatch = reader.pollRecords(false);
+                expectEquals(static_cast<int>(firstBatch.size()), 1);
+                if (!firstBatch.empty())
+                {
+                    expectEquals(static_cast<int>(firstBatch[0].sequence), 1);
+                    expect(firstBatch[0].level == halionbridge::log::Level::info);
+                    expectEquals(firstBatch[0].message, std::string("First message with 100% intact path"));
+                }
+
+                // Finish the split UTF-8 sequence, duplicate seq 1, and leave a trailing unterminated line.
+                writer.put(static_cast<char>(0xB6));
+                writer << " done\n";
+                writer << "1\ti\tDuplicate sequence should be skipped\n";
+                writer << "3\te\tTrailing line without newline";
+                writer.flush();
+
+                const auto secondBatch = reader.pollRecords(false);
+                expectEquals(static_cast<int>(secondBatch.size()), 1);
+                if (!secondBatch.empty())
+                {
+                    expectEquals(static_cast<int>(secondBatch[0].sequence), 2);
+                    expect(secondBatch[0].level == halionbridge::log::Level::warn);
+                    expectEquals(secondBatch[0].message, std::string("Split UTF-8: \xC3\xB6 done"));
+                }
+
+                const auto finalBatch = reader.pollRecords(true);
+                expectEquals(static_cast<int>(finalBatch.size()), 1);
+                if (!finalBatch.empty())
+                {
+                    expectEquals(static_cast<int>(finalBatch[0].sequence), 3);
+                    expect(finalBatch[0].level == halionbridge::log::Level::error);
+                    expectEquals(finalBatch[0].message, std::string("Trailing line without newline"));
+                }
+
+                expect(reader.pollRecords(true).empty());
+            }
+
+            expect(halionbridge::detail::deleteProgressLogFile(logFile));
+            expect(!logFile.existsAsFile());
+            tempDir.deleteRecursively();
+        }
+
+        beginTest("Progress Log - ScopedProgressLogTailer live streaming and stale cleanup");
+        {
+            auto tempDir = cleanTempDirectory("halionbridge_progress_log_tailer");
+            expect(tempDir.createDirectory());
+
+            const auto staleOne = tempDir.getChildFile("halionbridge_progress_stale_1.log");
+            const auto staleTwo = tempDir.getChildFile("halionbridge_progress_stale_2.log");
+            const auto keepLua = tempDir.getChildFile("halionbridge_builder.lua");
+            expect(staleOne.replaceWithText("1\ti\told\n"));
+            expect(staleTwo.replaceWithText("2\ti\told\n"));
+            expect(keepLua.replaceWithText("return {}"));
+
+            const auto cleanup = halionbridge::detail::deleteStaleProgressLogs(tempDir);
+            expectEquals(cleanup.found, 2);
+            expectEquals(cleanup.deleted, 2);
+            expectEquals(cleanup.failed, 0);
+            expect(!staleOne.existsAsFile());
+            expect(!staleTwo.existsAsFile());
+            expect(keepLua.existsAsFile());
+
+            const auto liveFile = tempDir.getChildFile("halionbridge_progress_active.log");
+            {
+                halionbridge::detail::ScopedProgressLogTailer tailer(liveFile, 15);
+                std::ofstream writer(halionbridge::detail::toStdPath(liveFile), std::ios::binary | std::ios::app);
+                expect(writer.is_open());
+                writer << "1\ti\tLive progress line one\n";
+                writer.flush();
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                writer << "2\te\tLive error line one\\nLive error line two\n";
+                writer.flush();
+                tailer.flushNow();
+                tailer.stopAndDrain();
+            }
+
+            expect(halionbridge::detail::deleteProgressLogFile(liveFile));
+            expect(!liveFile.existsAsFile());
+            tempDir.deleteRecursively();
+        }
+
         beginTest("Path Normalization");
         {
             auto quoted = halionbridge::detail::normalizeCliPath("\"relative-folder///\"");
@@ -3034,6 +3193,7 @@ class BridgeTests : public juce::UnitTest
             expect(text.find("halionbridge_builder") != std::string::npos);
             expect(text.find("runtimePathPrefix") != std::string::npos);
             expect(text.find("HALIONBRIDGE_OUTPUT_ROOT") != std::string::npos);
+            expect(text.find("HALIONBRIDGE_PROGRESS_LOG = nil") != std::string::npos);
             expect(text.find("HALIONBRIDGE_BUILD_SLICE_START = nil") != std::string::npos);
 
             auto outputText = halionbridge::Bridge::createRuntimeModuleText(buildDirectory, std::filesystem::path("D:\\halion output"));
@@ -3050,6 +3210,9 @@ class BridgeTests : public juce::UnitTest
             expect(builderLua.contains("BUILD_SCRIPT_TIMEOUT_MS = 600000"));
             expect(builderLua.contains("ctx.output_dir"));
             expect(builderLua.contains("HALIONBRIDGE_OUTPUT_ROOT"));
+            expect(builderLua.contains("HALIONBRIDGE_PROGRESS_LOG"));
+            expect(builderLua.contains("writeProgressLogLine"));
+            expect(builderLua.contains("closeProgressLog"));
             expect(builderLua.contains("outputPresetPath(path)"));
             expect(builderLua.contains("function context.save_preset(path, object, plugin, attributes)"));
             expect(builderLua.contains("savePreset(outputPresetPath(path), object, plugin or \"H7\", attributes)"));
@@ -3060,6 +3223,18 @@ class BridgeTests : public juce::UnitTest
             expect(builderLua.contains("emit(\"info\", \"Progress marker\")"));
             expect(!builderLua.contains("emit(\"info\", line)"));
             expect(!builderLua.contains("function context.yield"));
+
+            const auto remapLua =
+                juce::File::getCurrentWorkingDirectory().getChildFile("halion-lua").getChildFile("preset_remap.lua").loadFileAsString();
+            expect(remapLua.contains("HALIONBRIDGE_PROGRESS_LOG"));
+            expect(remapLua.contains("writeProgressLogLine"));
+            expect(remapLua.contains("closeProgressLog"));
+
+            const auto inspectLua =
+                juce::File::getCurrentWorkingDirectory().getChildFile("halion-lua").getChildFile("preset_inspect.lua").loadFileAsString();
+            expect(inspectLua.contains("HALIONBRIDGE_PROGRESS_LOG"));
+            expect(inspectLua.contains("writeProgressLogLine"));
+            expect(inspectLua.contains("closeProgressLog"));
         }
 
         beginTest("Plugin Location - platform default path");

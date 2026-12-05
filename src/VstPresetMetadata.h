@@ -55,8 +55,12 @@ std::vector<std::string> vstPresetMetadataFieldNames();
 std::vector<VstPresetMetadataRecord> parseVstPresetMetadataCsv(std::string_view text, std::vector<std::string>& errors);
 std::string writeVstPresetMetadataCsv(std::span<const VstPresetMetadataRecord> records);
 std::filesystem::path makeVstPresetInfoReplacementTemporaryPath(const std::filesystem::path& destination);
+bool validateVstPresetContainerBytes(std::span<const std::byte> bytes, const std::filesystem::path& displayPath, std::string& error);
 bool readVstPresetInfoChunk(const std::filesystem::path& preset, std::optional<std::string>& info, std::string& error);
 bool restoreVstPresetInfoChunk(const std::filesystem::path& sourcePreset, const std::filesystem::path& transformedPreset,
                                std::string& error);
+bool publishVstPresetWithRestoredInfoChunk(const std::filesystem::path& sourcePreset, const std::filesystem::path& transformedPreset,
+                                           const std::filesystem::path& destinationPreset, bool allowOverwrite, std::string& outputSha256,
+                                           std::string& error);
 
 } // namespace halionbridge::detail
