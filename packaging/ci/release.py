@@ -266,7 +266,7 @@ def refresh_assets(endpoint: str, current: dict, files: list[Path], ctx: dict) -
         if len(matches) != 1 or not asset_matches(matches[0], expected[path.name]):
             raise ValueError(f"Uploaded asset verification failed: {path.name}")
         uploaded[matches[0]["id"]] = path.name
-    # Retain the previous complete set until all seven incoming uploads exist
+    # Retain the previous complete set until all three incoming ZIP uploads exist
     # and verify. A fresh staging prefix also makes identical-commit retries safe.
     assets = release_assets(endpoint)
     base = f"repos/{ctx['repository']}"
@@ -312,10 +312,7 @@ def draft(root: Path, ctx: dict) -> dict:
     if current is not None:
         check_existing(current, ctx)
     verify_remote_tag(base, tag, ctx)
-    archives = verify_assets(root, ctx)
-    payloads = sorted(archives + [root / f"{platform}.json" for platform in PLATFORMS])
-    checksums = root / "SHA256SUMS.txt"
-    checksums.write_text("".join(f"{digest(path)}  {path.name}\n" for path in payloads), encoding="utf-8")
+    archives = sorted(verify_assets(root, ctx))
     created = current is None
     if created:
         try:
@@ -330,7 +327,7 @@ def draft(root: Path, ctx: dict) -> dict:
             check_existing(api(endpoint), ctx)
             api(endpoint, "PATCH", metadata(ctx))
         current = checked_current(endpoint, ctx)
-        refresh_assets(endpoint, current, payloads + [checksums], ctx)
+        refresh_assets(endpoint, current, archives, ctx)
     except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         location = current.get("html_url") or f"release ID {current['id']}"
         if created and is_tag:

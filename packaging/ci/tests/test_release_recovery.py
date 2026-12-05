@@ -27,8 +27,9 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(backend.current["target_commitish"], ctx["sha"])
         self.assertEqual(backend.current["body"], release.notes(ctx))
         names = {asset["name"] for asset in backend.assets}
-        self.assertEqual(names, {path.name for path in root.iterdir() if path.suffix != ".sha256"})
-        self.assertEqual(len(backend.assets), 7)
+        self.assertEqual(names, {path.name for path in root.iterdir() if path.suffix == ".zip"})
+        self.assertEqual(len(backend.assets), 3)
+        self.assertFalse((root / "SHA256SUMS.txt").exists())
         for asset in backend.assets:
             self.assertEqual(asset["digest"], "sha256:" + release.digest(root / asset["name"]))
             self.assertEqual(asset["state"], "uploaded")
@@ -47,10 +48,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(result["action"], "refreshed")
             self.assert_complete(backend, root, ctx)
             self.assertEqual(other, backend.others)
-            self.assertTrue(all(previous_names.issubset(set(names)) for names in backend.upload_checks[-7:]))
-            checksums = (root / "SHA256SUMS.txt").read_text().splitlines()
-            expected = sorted(path for path in root.iterdir() if path.suffix in (".json", ".zip"))
-            self.assertEqual(checksums, [release.digest(path) + "  " + path.name for path in expected])
+            self.assertTrue(all(previous_names.issubset(set(names)) for names in backend.upload_checks[-3:]))
 
     def test_completion_and_recovery_updates_preserve_pending_tag_and_commit(self):
         for fail in (False, True):
@@ -88,7 +86,7 @@ class RecoveryTests(unittest.TestCase):
             self.assert_complete(backend, root, ctx)
 
     def test_each_interrupted_branch_refresh_is_repairable(self):
-        failures = [("upload", n) for n in range(1, 8)] + [("rename", n) for n in range(1, 8)]
+        failures = [("upload", n) for n in range(1, 4)] + [("rename", n) for n in range(1, 4)]
         failures += [(stage, 1) for stage in ("metadata", "delete", "delete-response", "rename-response", "complete", "complete-response", "upload-response")]
         for stage, occurrence in failures:
             with self.subTest(stage=stage, occurrence=occurrence), tempfile.TemporaryDirectory() as directory:
@@ -205,7 +203,7 @@ class RecoveryTests(unittest.TestCase):
 
             def api(endpoint, method="GET", payload=None, **kwargs):
                 result = backend.api(endpoint, method, payload, **kwargs)
-                if inject[0] and method == "GET" and "/assets?" in endpoint and backend.counts.get("rename", 0) == 7:
+                if inject[0] and method == "GET" and "/assets?" in endpoint and backend.counts.get("rename", 0) == 3:
                     inject[0] = False
                     result.append(dict(id=999, name="extra.zip", state="uploaded", size=1, digest="bad"))
                 return result
