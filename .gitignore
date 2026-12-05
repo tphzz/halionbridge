@@ -84,3 +84,4 @@ plans
 # ignore generated files in the example directories
 examples/**/*.vstpreset
 examples/synth-single-cycle-uninitialized/halionbridge_build.lua
+*.pyc

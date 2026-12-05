@@ -143,7 +143,10 @@ def verify_assets(root: Path, ctx: dict) -> list[Path]:
         if set(manifest) != set(ctx) | {"platform", "archive", "sha256"}:
             raise ValueError(f"Unexpected manifest fields in {platform}")
         for key, value in dict(ctx, platform=platform).items():
-            if type(manifest.get(key)) is not type(value) or manifest[key] != value:
+            if key == "run_attempt":
+                if type(manifest.get(key)) is not int or not (1 <= manifest[key] <= value):
+                    raise ValueError(f"Mismatched {key} in {platform}")
+            elif type(manifest.get(key)) is not type(value) or manifest[key] != value:
                 raise ValueError(f"Mismatched {key} in {platform}")
         name = manifest.get("archive")
         validate_archive_name(name, platform, ctx)
